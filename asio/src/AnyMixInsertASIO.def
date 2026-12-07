@@ -1,0 +1,8 @@
+; Export list for the MSVC build. MinGW keeps --export-all-symbols, so this
+; file exists only to give the cl linker the same export surface.
+EXPORTS
+  DllGetClassObject
+  DllCanUnloadNow
+  DllRegisterServer
+  DllUnregisterServer
+  AnyMix_CheckInsert
