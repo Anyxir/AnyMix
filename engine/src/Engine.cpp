@@ -8,6 +8,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <audioclient.h>
+#include <endpointvolume.h>
 #include <mmdeviceapi.h>
 #include <mmreg.h>
 #include <functiondiscoverykeys_devpkey.h>
@@ -44,6 +45,13 @@ namespace {
 constexpr int kRingFrames = 16384;
 constexpr float kBassHz = 85.f;
 constexpr float kTrebleHz = 3200.f;
+// Loopback watchdog thresholds. A cable that has delivered no packet for this
+// long while its endpoint still shows a peak is declared dead: WASAPI keeps
+// returning S_OK from a client that no longer receives anything, so only the
+// endpoint's own meter can tell a broken client from a silent source.
+constexpr uint32_t kCableStallMs = 3000;
+constexpr uint32_t kCableHealCooldownMs = 5000;
+constexpr float kCablePeakFloor = 0.0005f;
 
 void CopyText(wchar_t* dst, int capacity, const wchar_t* src) {
   if (capacity <= 0) {
@@ -535,11 +543,24 @@ void DecodeFrame(const WasapiEnd& end, const BYTE* frame, float& left, float& ri
   right = end.channels > 1 ? sample(1) : left;
 }
 
-uint32_t DrainLoopback(WasapiEnd& end, FloatRing& ring) {
-  if (!end.open || end.capture == nullptr) {
-    return 0;
-  }
+// Diagnostic counters for one DrainLoopback call. The audio thread reports them
+// per virtual strip so WriteDiagLoop can say why a strip stays silent: was the
+// loopback client open, how many packets it delivered, and whether the ring was
+// full (dropped) when data arrived.
+struct LoopFeed {
+  uint32_t calls = 0;
+  uint32_t packets = 0;
   uint32_t pushed = 0;
+  uint32_t dropped = 0;
+  bool open = false;
+};
+
+LoopFeed DrainLoopback(WasapiEnd& end, FloatRing& ring) {
+  LoopFeed feed;
+  feed.open = end.open && end.capture != nullptr;
+  if (!feed.open) {
+    return feed;
+  }
   UINT32 packet = 0;
   float block[1024 * 2];
   while (SUCCEEDED(end.capture->GetNextPacketSize(&packet)) && packet > 0) {
@@ -549,6 +570,7 @@ uint32_t DrainLoopback(WasapiEnd& end, FloatRing& ring) {
     if (FAILED(end.capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) {
       break;
     }
+    feed.packets += 1;
     UINT32 offset = 0;
     while (offset < frames) {
       const UINT32 count = std::min<UINT32>(1024, frames - offset);
@@ -560,13 +582,14 @@ uint32_t DrainLoopback(WasapiEnd& end, FloatRing& ring) {
           DecodeFrame(end, bytes + static_cast<size_t>(i) * end.blockAlign, block[i * 2], block[i * 2 + 1]);
         }
       }
-      ring.Push(block, count);
-      pushed += count;
+      feed.dropped += ring.Push(block, count);
+      feed.pushed += count;
       offset += count;
     }
     end.capture->ReleaseBuffer(frames);
   }
-  return pushed;
+  feed.calls = 1;
+  return feed;
 }
 
 void EncodeFrame(const WasapiEnd& end, float left, float right, BYTE* frame) {
@@ -1110,6 +1133,46 @@ struct Engine::Impl {
   std::atomic<uint64_t> missedDeadlines{0};
   std::atomic<int> audioPriority{0};
   std::atomic<int> mmcssOn{0};
+  // Per-virtual-strip loopback feed counters. They answer "why is this strip
+  // silent" with facts instead of guesses: how often the drain ran, how many
+  // packets and frames the WASAPI loopback client delivered, how many frames the
+  // ring had to drop, whether the client was open, and the format it settled on.
+  std::atomic<uint64_t> loopCall[kVirtualStrips];
+  std::atomic<uint64_t> loopPacket[kVirtualStrips];
+  std::atomic<uint64_t> loopPush[kVirtualStrips];
+  std::atomic<uint64_t> loopDrop[kVirtualStrips];
+  std::atomic<uint64_t> loopFillAtPop[kVirtualStrips];
+  std::atomic<int> loopOpen[kVirtualStrips];
+  std::atomic<int> loopReady[kVirtualStrips];
+  std::atomic<int> loopBuffer[kVirtualStrips];
+  std::atomic<int> loopChannels[kVirtualStrips];
+  std::atomic<int> loopBits[kVirtualStrips];
+  wchar_t loopId[kVirtualStrips][512]{};
+  // Loopback watchdog. The audio thread reopens a cable when this mask has a
+  // bit set; the diagnostics thread is the only writer, so the flag is the only
+  // thing the two threads ever agree on. The stall/cooldown bookkeeping is
+  // diagnostics-thread-local bookkeeping and needs no atomic.
+  std::atomic<uint32_t> cableHeal{0};
+  std::atomic<uint64_t> cableHeals[kVirtualStrips]{};
+  uint64_t cableLastPacket[kVirtualStrips]{};
+  uint32_t cableStallMs[kVirtualStrips]{};
+  ULONGLONG cableLastHealMs[kVirtualStrips]{};
+  // Time-resolved feed diagnostics. The cumulative counters above answer "did
+  // audio ever arrive"; these answer "did it arrive this half second", which is
+  // what tells a hard reserve gate apart from a bursty driver.
+  std::atomic<uint64_t> mutedFrames[kVirtualStrips];   // frames the else-branch zeroed
+  std::atomic<uint64_t> holdOk[kVirtualStrips];        // iterations the pop gate opened
+  std::atomic<uint64_t> liveGapIters{0};                // iterations that took the liveGap path
+  std::atomic<uint64_t> readyZeroIters{0};              // iterations with no ready stream
+  std::atomic<uint64_t> playableZeroIters{0};           // iterations that decided playable == 0
+  std::atomic<uint64_t> framesSum{0};
+  // Delta bookkeeping for WriteDiagLoop: previous sample, diag thread only.
+  uint64_t prevPush[kVirtualStrips]{};
+  uint64_t prevMuted[kVirtualStrips]{};
+  uint64_t prevHold[kVirtualStrips]{};
+  uint64_t prevPopActual{0};
+  uint64_t prevBlocks{0};
+  uint64_t prevFramesSum{0};
   struct CycleTrace {
     uint64_t qpc;
     uint16_t wasapiFree;
@@ -1231,6 +1294,25 @@ struct Engine::Impl {
     for (int i = 0; i < kMicStrips; ++i) {
       gateLevel[i].store(0.f);
       gateOpen[i].store(false);
+    }
+    for (int i = 0; i < kVirtualStrips; ++i) {
+      loopCall[i].store(0);
+      loopPacket[i].store(0);
+      loopPush[i].store(0);
+      loopDrop[i].store(0);
+      loopFillAtPop[i].store(0);
+      loopOpen[i].store(0);
+      loopReady[i].store(0);
+      loopBuffer[i].store(0);
+      loopChannels[i].store(0);
+      loopBits[i].store(0);
+      loopId[i][0] = 0;
+      mutedFrames[i].store(0);
+      holdOk[i].store(0);
+      cableLastPacket[i] = 0;
+      cableStallMs[i] = 0;
+      cableLastHealMs[i] = 0;
+      cableHeals[i].store(0);
     }
     playSpace = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   }
@@ -1715,7 +1797,75 @@ struct Engine::Impl {
     return written;
   }
 
-  void WriteDiagLoop() {
+  // Peak level of a render endpoint, measured from the shared mix of every client
+// rendering into it. This is the only way to distinguish a dead loopback client
+// from a genuinely silent endpoint, because both report "no packets".
+bool EndpointPeak(const wchar_t* id, float& peak) {
+  peak = 0.f;
+  if (id == nullptr || id[0] == 0) {
+    return false;
+  }
+  IMMDeviceEnumerator* enumerator = nullptr;
+  if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                              __uuidof(IMMDeviceEnumerator),
+                              reinterpret_cast<void**>(&enumerator)))) {
+    return false;
+  }
+  IMMDevice* device = nullptr;
+  const HRESULT found = enumerator->GetDevice(id, &device);
+  enumerator->Release();
+  if (FAILED(found) || device == nullptr) {
+    return false;
+  }
+  IAudioMeterInformation* meter = nullptr;
+  const HRESULT activated =
+      device->Activate(__uuidof(IAudioMeterInformation), CLSCTX_ALL, nullptr,
+                       reinterpret_cast<void**>(&meter));
+  device->Release();
+  if (FAILED(activated) || meter == nullptr) {
+    return false;
+  }
+  const HRESULT got = meter->GetPeakValue(&peak);
+  meter->Release();
+  return SUCCEEDED(got);
+}
+
+void WatchLoopbackCables() {
+  const ULONGLONG now = GetTickCount64();
+  uint32_t heal = 0;
+  for (int stream = 0; stream < kVirtualStrips; ++stream) {
+    const uint64_t packets = loopPacket[stream].load(std::memory_order_relaxed);
+    const bool advanced = packets != cableLastPacket[stream];
+    cableLastPacket[stream] = packets;
+    if (advanced) {
+      cableStallMs[stream] = 0;
+      continue;
+    }
+    cableStallMs[stream] += 500;
+    if (cableStallMs[stream] < kCableStallMs ||
+        (cableLastHealMs[stream] != 0 && now - cableLastHealMs[stream] < kCableHealCooldownMs)) {
+      continue;
+    }
+    // A dead client and an idle endpoint look identical from the capture side.
+    // Only the endpoint's own peak meter can separate them, so never reopen a
+    // cable on suspicion alone: that would churn idle endpoints forever.
+    float peak = 0.f;
+    if (EndpointPeak(loopId[stream], peak) && peak > kCablePeakFloor) {
+      heal |= 1u << stream;
+      cableStallMs[stream] = 0;
+      cableLastHealMs[stream] = now;
+    }
+  }
+  if (heal != 0) {
+    cableHeal.fetch_or(heal, std::memory_order_relaxed);
+  }
+}
+
+void WriteDiagLoop() {
+    // EndpointPeak needs COM. This thread has its own apartment, so initialize
+    // and release it here rather than assuming the audio thread's apartment.
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool comOwn = SUCCEEDED(comHr) && comHr != RPC_E_CHANGED_MODE;
     wchar_t path[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, path, MAX_PATH);
     wchar_t* slash = wcsrchr(path, L'\\');
@@ -1825,7 +1975,56 @@ struct Engine::Impl {
           static_cast<unsigned long long>(activeFillCount.load()),
           static_cast<unsigned long long>(framesCaptured.load()),
           static_cast<unsigned long long>(captureUnderruns.load()));
+      std::fwprintf(file, L"cables vadOpen=%d retry=%d note=%ls\n", vadOpen.load(), cableRetry,
+                    cableNote[0] != 0 ? cableNote : L"-");
+      for (int stream = 0; stream < kVirtualStrips; ++stream) {
+        std::fwprintf(file,
+                      L"cable %ls open=%d buf=%d ch=%d bits=%d calls=%llu pkt=%llu push=%llu "
+                      L"drop=%llu fillNow=%llu ready=%d id=%ls\n",
+                      kVirtualDeviceNames[stream], loopOpen[stream].load(),
+                      loopBuffer[stream].load(), loopChannels[stream].load(),
+                      loopBits[stream].load(),
+                      static_cast<unsigned long long>(loopCall[stream].load()),
+                      static_cast<unsigned long long>(loopPacket[stream].load()),
+                      static_cast<unsigned long long>(loopPush[stream].load()),
+                      static_cast<unsigned long long>(loopDrop[stream].load()),
+                      static_cast<unsigned long long>(loopFillAtPop[stream].load()),
+                      loopReady[stream].load(),
+                      loopId[stream][0] != 0 ? loopId[stream] : L"-");
+        std::fwprintf(file, L"cable %ls healed=%llu\n", kVirtualDeviceNames[stream],
+                      static_cast<unsigned long long>(cableHeals[stream].load()));
+      }
       std::fflush(file);
+      // Per-half-second deltas. The cumulative lines above mix the whole run
+      // together; this one shows the shape of the feed over time, which is the
+      // only way to separate a hard reserve gate from a bursty driver.
+      {
+        std::fwprintf(file, L"interval blocks_delta=%llu framesSum_delta=%llu liveGap=%llu "
+                            L"readyZero=%llu playableZero=%llu",
+                      static_cast<unsigned long long>(blocksNow - prevBlocks),
+                      static_cast<unsigned long long>(framesSum.load() - prevFramesSum),
+                      static_cast<unsigned long long>(liveGapIters.load()),
+                      static_cast<unsigned long long>(readyZeroIters.load()),
+                      static_cast<unsigned long long>(playableZeroIters.load()));
+        for (int stream = 0; stream < kVirtualStrips; ++stream) {
+          const uint64_t pushed = loopPush[stream].load(std::memory_order_relaxed) - prevPush[stream];
+          const uint64_t muted =
+              mutedFrames[stream].load(std::memory_order_relaxed) - prevMuted[stream];
+          const uint64_t hold = holdOk[stream].load(std::memory_order_relaxed) - prevHold[stream];
+          prevPush[stream] += pushed;
+          prevMuted[stream] += muted;
+          prevHold[stream] += hold;
+          std::fwprintf(file, L" | s%d push=%llu hold=%llu muted=%llu", stream,
+                        static_cast<unsigned long long>(pushed), static_cast<unsigned long long>(hold),
+                        static_cast<unsigned long long>(muted));
+        }
+        std::fwprintf(file, L" | popActual_delta=%llu\n",
+                      static_cast<unsigned long long>(popActual.load() - prevPopActual));
+        prevBlocks = blocksNow;
+        prevFramesSum = framesSum.load();
+        prevPopActual = popActual.load();
+        std::fflush(file);
+      }
       if (cycles != nullptr && trace != nullptr && qpcFreq.QuadPart != 0) {
         const uint32_t ready = std::min(traceWrite.load(std::memory_order_relaxed), kTraceCap);
         while (dumped < ready) {
@@ -1886,6 +2085,10 @@ struct Engine::Impl {
         std::fflush(prodFile);
       }
       Sleep(500);
+      WatchLoopbackCables();
+    }
+    if (comOwn) {
+      CoUninitialize();
     }
     std::fclose(file);
     if (cycles != nullptr) {
@@ -1928,9 +2131,16 @@ struct Engine::Impl {
         CopyText(cableNote, 160, text);
         continue;
       }
+      // Record the endpoint the loopback was pointed at, plus the format it
+      // settled on. A wrong id or an unexpected format is the whole answer.
+      CopyText(loopId[i], 512, id);
       if (!OpenLoopback(id, ends[i], err)) {
         CopyText(cableNote, 160, err.c_str());
       }
+      // WasapiEnd fields are written by this thread only; publish the copy.
+      loopBuffer[i].store(static_cast<int>(ends[i].bufferFrames), std::memory_order_relaxed);
+      loopChannels[i].store(static_cast<int>(ends[i].channels), std::memory_order_relaxed);
+      loopBits[i].store(static_cast<int>(ends[i].bits), std::memory_order_relaxed);
     }
     openCount = 0;
     for (int i = 0; i < kVirtualStrips; ++i) {
@@ -2158,13 +2368,39 @@ struct Engine::Impl {
       } else if (!renderOpen) {
         frames = kBlockFrames;
       }
+      // Reopen a loopback cable the watchdog declared dead. The close and the ring
+// reset have to happen here, where ends[] and virtualIn[] are in scope, and the
+// re-open itself is EnsureCables' normal path, so nothing new runs on the audio
+// thread beyond a flag test. Clearing the ring discards the pre-stall audio that
+// would otherwise play out as a delayed burst once the cable revives.
+      const uint32_t heal = cableHeal.exchange(0, std::memory_order_relaxed);
+      if (heal != 0) {
+        for (int stream = 0; stream < kVirtualStrips; ++stream) {
+          if ((heal & (1u << stream)) == 0) {
+            continue;
+          }
+          cableHeals[stream].fetch_add(1, std::memory_order_relaxed);
+          if (loops[stream].open) {
+            loops[stream].Close();
+          }
+          virtualIn[stream].Clear();
+          streamReady[stream] = false;
+          lastPushQpc[stream] = 0;
+          cableRetry = 0;
+        }
+      }
       EnsureCables(loops);
       for (int stream = 0; stream < kVirtualStrips; ++stream) {
-        const uint32_t pushed = DrainLoopback(loops[stream], virtualIn[stream]);
-        if (pushed == 0) {
+        const LoopFeed feed = DrainLoopback(loops[stream], virtualIn[stream]);
+        loopCall[stream].fetch_add(feed.calls, std::memory_order_relaxed);
+        loopPacket[stream].fetch_add(feed.packets, std::memory_order_relaxed);
+        loopPush[stream].fetch_add(feed.pushed, std::memory_order_relaxed);
+        loopDrop[stream].fetch_add(feed.dropped, std::memory_order_relaxed);
+        loopOpen[stream].store(feed.open ? 1 : 0, std::memory_order_relaxed);
+        if (feed.pushed == 0) {
           continue;
         }
-        pushedFrames[stream] += pushed;
+        pushedFrames[stream] += feed.pushed;
         driverPackets[stream] += 1;
         LARGE_INTEGER ioctlTick{};
         QueryPerformanceCounter(&ioctlTick);
@@ -2276,8 +2512,10 @@ struct Engine::Impl {
       if (reserve > 0) {
         if (liveGap) {
           playable = 0;
+          liveGapIters.fetch_add(1, std::memory_order_relaxed);
         } else if (readyStreams == 0) {
           playable = frames;
+          readyZeroIters.fetch_add(1, std::memory_order_relaxed);
         } else {
           playable = leastExcess;
         }
@@ -2288,6 +2526,10 @@ struct Engine::Impl {
       if (renderPrimed) {
         activeFillSum.fetch_add(playable, std::memory_order_relaxed);
         activeFillCount.fetch_add(1, std::memory_order_relaxed);
+        if (playable == 0) {
+          playableZeroIters.fetch_add(1, std::memory_order_relaxed);
+        }
+        framesSum.fetch_add(frames, std::memory_order_relaxed);
         ringFill.store(playable, std::memory_order_relaxed);
         uint32_t seenMin = ringMin.load(std::memory_order_relaxed);
         while (playable < seenMin &&
@@ -2415,6 +2657,8 @@ struct Engine::Impl {
         const uint32_t fill = virtualIn[stream].Available();
         fillBefore[stream] = fill;
         fillBeforeSum.fetch_add(fill, std::memory_order_relaxed);
+        loopFillAtPop[stream].store(static_cast<uint64_t>(fill), std::memory_order_relaxed);
+        loopReady[stream].store(streamReady[stream] ? 1 : 0, std::memory_order_relaxed);
         popRequested.fetch_add(frames, std::memory_order_relaxed);
         if (stream == kGame || stream == kMusic) {
           LARGE_INTEGER prep{};
@@ -2431,8 +2675,10 @@ struct Engine::Impl {
           virtualIn[stream].Pop(virtualBlock[stream], frames);
           poppedFrames[stream] = frames;
           popActual.fetch_add(frames, std::memory_order_relaxed);
+          holdOk[stream].fetch_add(1, std::memory_order_relaxed);
         } else {
           std::memset(virtualBlock[stream], 0, sizeof(float) * frames * kChannels);
+          mutedFrames[stream].fetch_add(frames, std::memory_order_relaxed);
         }
         fillAfter[stream] = virtualIn[stream].Available();
         fillAfterSum.fetch_add(fillAfter[stream], std::memory_order_relaxed);
