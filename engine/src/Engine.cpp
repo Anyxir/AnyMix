@@ -8,7 +8,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <audioclient.h>
-#include <endpointvolume.h>
+#include <audiopolicy.h>
 #include <mmdeviceapi.h>
 #include <mmreg.h>
 #include <functiondiscoverykeys_devpkey.h>
@@ -46,12 +46,21 @@ constexpr int kRingFrames = 16384;
 constexpr float kBassHz = 85.f;
 constexpr float kTrebleHz = 3200.f;
 // Loopback watchdog thresholds. A cable that has delivered no packet for this
-// long while its endpoint still shows a peak is declared dead: WASAPI keeps
-// returning S_OK from a client that no longer receives anything, so only the
-// endpoint's own meter can tell a broken client from a silent source.
-constexpr uint32_t kCableStallMs = 3000;
-constexpr uint32_t kCableHealCooldownMs = 5000;
-constexpr float kCablePeakFloor = 0.0005f;
+// long while its endpoint still reports a render session is declared dead:
+// WASAPI keeps returning S_OK from a client that no longer receives anything,
+// so only the endpoint's session list can tell a broken client from a silent
+// source. The peak meter cannot: ASIOVADPRO drives it from the loopback itself.
+//
+// Recovery is a race against the driver, not a guarantee. ASIOVADPRO only feeds
+// an already-open loopback with render clients that start after it, so a cable
+// opened while a client was already playing stays dead until the driver re-wires
+// the stream. Reopening the capture client and nudging the endpoint's render
+// client set are the only two levers available; both are retried, the reopen
+// cheaply and often, the nudge rarely because it puts a real (silent) render
+// client on the endpoint while it runs.
+constexpr uint32_t kCableStallMs = 2000;
+constexpr uint32_t kCableHealCooldownMs = 2000;
+constexpr uint32_t kCableNudgeCooldownMs = 10000;
 
 void CopyText(wchar_t* dst, int capacity, const wchar_t* src) {
   if (capacity <= 0) {
@@ -1148,12 +1157,14 @@ struct Engine::Impl {
   std::atomic<int> loopChannels[kVirtualStrips];
   std::atomic<int> loopBits[kVirtualStrips];
   wchar_t loopId[kVirtualStrips][512]{};
-  // Loopback watchdog. The audio thread reopens a cable when this mask has a
-  // bit set; the diagnostics thread is the only writer, so the flag is the only
-  // thing the two threads ever agree on. The stall/cooldown bookkeeping is
-  // diagnostics-thread-local bookkeeping and needs no atomic.
+  // Loopback watchdog bookkeeping. The diagnostics thread is the only writer and
+  // the only reader, so none of this needs an atomic; the audio thread is never
+  // involved, by design: the nudge acts on the endpoint, not on the client.
+  int cableSessionsSeen[kVirtualStrips]{};
   std::atomic<uint32_t> cableHeal{0};
   std::atomic<uint64_t> cableHeals[kVirtualStrips]{};
+  std::atomic<uint64_t> cableNudges[kVirtualStrips]{};
+  ULONGLONG cableLastNudgeMs[kVirtualStrips]{};
   uint64_t cableLastPacket[kVirtualStrips]{};
   uint32_t cableStallMs[kVirtualStrips]{};
   ULONGLONG cableLastHealMs[kVirtualStrips]{};
@@ -1312,7 +1323,10 @@ struct Engine::Impl {
       cableLastPacket[i] = 0;
       cableStallMs[i] = 0;
       cableLastHealMs[i] = 0;
+      cableSessionsSeen[i] = 0;
       cableHeals[i].store(0);
+      cableNudges[i].store(0);
+      cableLastNudgeMs[i] = 0;
     }
     playSpace = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   }
@@ -1797,11 +1811,18 @@ struct Engine::Impl {
     return written;
   }
 
-  // Peak level of a render endpoint, measured from the shared mix of every client
-// rendering into it. This is the only way to distinguish a dead loopback client
-// from a genuinely silent endpoint, because both report "no packets".
-bool EndpointPeak(const wchar_t* id, float& peak) {
-  peak = 0.f;
+  // Nudge a render endpoint so the driver re-wires its loopback stream.
+//
+// ASIOVADPRO only routes a render client's audio into an already-open loopback
+// capture client when the endpoint's render client set changes. A loopback that
+// opened while a client was already playing stays silent for that client until
+// something connects or disconnects, which is why relaunching AnyMix sometimes
+// helped and sometimes did not: winning the race is a matter of timing.
+//
+// Opening and immediately closing our own empty shared render client produces
+// exactly those two topology events. It renders nothing, so it cannot inject
+// audio anywhere; it only makes the driver look again.
+bool NudgeEndpointRender(const wchar_t* id) {
   if (id == nullptr || id[0] == 0) {
     return false;
   }
@@ -1817,17 +1838,110 @@ bool EndpointPeak(const wchar_t* id, float& peak) {
   if (FAILED(found) || device == nullptr) {
     return false;
   }
-  IAudioMeterInformation* meter = nullptr;
-  const HRESULT activated =
-      device->Activate(__uuidof(IAudioMeterInformation), CLSCTX_ALL, nullptr,
-                       reinterpret_cast<void**>(&meter));
+  IAudioClient* client = nullptr;
+  const HRESULT activated = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                             reinterpret_cast<void**>(&client));
   device->Release();
-  if (FAILED(activated) || meter == nullptr) {
+  if (FAILED(activated) || client == nullptr) {
     return false;
   }
-  const HRESULT got = meter->GetPeakValue(&peak);
-  meter->Release();
-  return SUCCEEDED(got);
+  const GUID ieeeFloat = {0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+  WAVEFORMATEXTENSIBLE format{};
+  format.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+  format.Format.nChannels = kChannels;
+  format.Format.nSamplesPerSec = kSampleRate;
+  format.Format.wBitsPerSample = 32;
+  format.Format.nBlockAlign = kChannels * 4;
+  format.Format.nAvgBytesPerSec = kSampleRate * format.Format.nBlockAlign;
+  format.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+  format.Samples.wValidBitsPerSample = 32;
+  format.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+  format.SubFormat = ieeeFloat;
+  // No event, no buffer prime, no data written: this client exists only to make
+  // the endpoint's render client list change twice.
+  const DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+  HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 100000, 0,
+                                  reinterpret_cast<WAVEFORMATEX*>(&format), nullptr);
+  if (SUCCEEDED(hr)) {
+    hr = client->Start();
+    if (SUCCEEDED(hr)) {
+      // A client that starts and stops without ever writing produces no stream
+      // transition at all, so the driver has no reason to look again. Writing a
+      // silent block makes it a real render client.
+      UINT32 frames = 0;
+      if (SUCCEEDED(client->GetBufferSize(&frames)) && frames > 0) {
+        IAudioRenderClient* render = nullptr;
+        if (SUCCEEDED(client->GetService(__uuidof(IAudioRenderClient),
+                                         reinterpret_cast<void**>(&render))) &&
+            render != nullptr) {
+          BYTE* data = nullptr;
+          if (SUCCEEDED(render->GetBuffer(frames, &data)) && data != nullptr) {
+            std::memset(data, 0, static_cast<size_t>(frames) * format.Format.nBlockAlign);
+            if (SUCCEEDED(render->ReleaseBuffer(frames, 0))) {
+              // Leave the stream running briefly so the driver registers it as a
+              // live client, then take the buffer back and close.
+              Sleep(120);
+              hr = client->Stop();
+            }
+          }
+          render->Release();
+        }
+      }
+    }
+  }
+  client->Release();
+  return SUCCEEDED(hr);
+}
+
+// Does a render endpoint currently hold any active render session?
+//
+// This is the signal that tells a dead loopback client from a silent endpoint.
+// The peak meter looks like the obvious choice but is not usable on this driver:
+// ASIOVADPRO feeds its meter from what a loopback capture client consumes, so
+// once a loopback client is attached the meter reads zero forever, exactly when
+// it is needed. The session enumerator keeps reporting the clients that are
+// rendering into the endpoint regardless, and it is what the app-meter code
+// already relies on for the same reason.
+//
+// One caveat that matters: a loopback capture client creates a session of its
+// own, so this always returns at least one even on a completely idle endpoint.
+// The caller therefore has to require that the cable has already delivered
+// audio at least once, which is what separates "used to work, now dead" from
+// "nothing has ever played here".
+bool EndpointHasSessions(const wchar_t* id, int& count) {
+  count = 0;
+  if (id == nullptr || id[0] == 0) {
+    return false;
+  }
+  IMMDeviceEnumerator* enumerator = nullptr;
+  if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                              __uuidof(IMMDeviceEnumerator),
+                              reinterpret_cast<void**>(&enumerator)))) {
+    return false;
+  }
+  IMMDevice* device = nullptr;
+  const HRESULT found = enumerator->GetDevice(id, &device);
+  enumerator->Release();
+  if (FAILED(found) || device == nullptr) {
+    return false;
+  }
+  IAudioSessionManager2* manager = nullptr;
+  const HRESULT activated = device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
+                                            reinterpret_cast<void**>(&manager));
+  device->Release();
+  if (FAILED(activated) || manager == nullptr) {
+    return false;
+  }
+  IAudioSessionEnumerator* sessions = nullptr;
+  HRESULT listed = S_FALSE;
+  if (manager->GetSessionEnumerator(&sessions) == S_OK && sessions != nullptr) {
+    int total = 0;
+    listed = sessions->GetCount(&total);
+    count = total;
+    sessions->Release();
+  }
+  manager->Release();
+  return listed == S_OK;
 }
 
 void WatchLoopbackCables() {
@@ -1846,12 +1960,28 @@ void WatchLoopbackCables() {
         (cableLastHealMs[stream] != 0 && now - cableLastHealMs[stream] < kCableHealCooldownMs)) {
       continue;
     }
+    // Never arm on a cable that has delivered nothing since the engine started:
+    // an idle endpoint reports its own loopback session, so the stall alone
+    // cannot distinguish "never used" from "used to work, now dead".
+    if (packets == 0) {
+      continue;
+    }
     // A dead client and an idle endpoint look identical from the capture side.
-    // Only the endpoint's own peak meter can separate them, so never reopen a
-    // cable on suspicion alone: that would churn idle endpoints forever.
-    float peak = 0.f;
-    if (EndpointPeak(loopId[stream], peak) && peak > kCablePeakFloor) {
+    // Only the endpoint's session list can separate them, so never nudge an
+    // endpoint on suspicion alone: that would churn idle endpoints forever.
+    int sessions = 0;
+    cableSessionsSeen[stream] =
+        EndpointHasSessions(loopId[stream], sessions) ? sessions : -1;
+    if (sessions > 0) {
       heal |= 1u << stream;
+      // The nudge puts a real render client on the endpoint while it runs, so it
+      // is heard as a dip. Retry it far less often than the reopen.
+      if (cableLastNudgeMs[stream] == 0 || now - cableLastNudgeMs[stream] >= kCableNudgeCooldownMs) {
+        cableLastNudgeMs[stream] = now;
+        if (NudgeEndpointRender(loopId[stream])) {
+          cableNudges[stream].fetch_add(1, std::memory_order_relaxed);
+        }
+      }
       cableStallMs[stream] = 0;
       cableLastHealMs[stream] = now;
     }
@@ -1991,8 +2121,11 @@ void WriteDiagLoop() {
                       static_cast<unsigned long long>(loopFillAtPop[stream].load()),
                       loopReady[stream].load(),
                       loopId[stream][0] != 0 ? loopId[stream] : L"-");
-        std::fwprintf(file, L"cable %ls healed=%llu\n", kVirtualDeviceNames[stream],
-                      static_cast<unsigned long long>(cableHeals[stream].load()));
+        std::fwprintf(file, L"cable %ls healed=%llu nudged=%llu stall=%u sessions=%d\n",
+                      kVirtualDeviceNames[stream],
+                      static_cast<unsigned long long>(cableHeals[stream].load()),
+                      static_cast<unsigned long long>(cableNudges[stream].load()),
+                      cableStallMs[stream], cableSessionsSeen[stream]);
       }
       std::fflush(file);
       // Per-half-second deltas. The cumulative lines above mix the whole run
@@ -2369,10 +2502,10 @@ void WriteDiagLoop() {
         frames = kBlockFrames;
       }
       // Reopen a loopback cable the watchdog declared dead. The close and the ring
-// reset have to happen here, where ends[] and virtualIn[] are in scope, and the
-// re-open itself is EnsureCables' normal path, so nothing new runs on the audio
-// thread beyond a flag test. Clearing the ring discards the pre-stall audio that
-// would otherwise play out as a delayed burst once the cable revives.
+      // reset have to happen here, where ends[] and virtualIn[] are in scope, and
+      // the re-open itself is EnsureCables' normal path, so nothing new runs on
+      // the audio thread beyond a flag test. Clearing the ring discards the
+      // pre-stall audio that would otherwise replay as a delayed burst.
       const uint32_t heal = cableHeal.exchange(0, std::memory_order_relaxed);
       if (heal != 0) {
         for (int stream = 0; stream < kVirtualStrips; ++stream) {
@@ -3314,3 +3447,5 @@ void Engine::RestoreVstState(int slot, const uint8_t* data, size_t size) {
 }
 
 }  // namespace anymix
+
+
