@@ -55,12 +55,18 @@ constexpr float kTrebleHz = 3200.f;
 // an already-open loopback with render clients that start after it, so a cable
 // opened while a client was already playing stays dead until the driver re-wires
 // the stream. Reopening the capture client and nudging the endpoint's render
-// client set are the only two levers available; both are retried, the reopen
-// cheaply and often, the nudge rarely because it puts a real (silent) render
-// client on the endpoint while it runs.
+// client set are the only two levers available.
+//
+// Both are audible: the reopen clears the strip's ring, and the nudge puts a
+// real (silent) render client on the endpoint, which the app hears as a dip.
+// That is why recovery is budgeted. A short burst of attempts is enough to win
+// the race, and if it does not land, retrying forever only grates, so the cable
+// goes quiet for a while and comes back later on its own.
 constexpr uint32_t kCableStallMs = 2000;
 constexpr uint32_t kCableHealCooldownMs = 2000;
-constexpr uint32_t kCableNudgeCooldownMs = 10000;
+constexpr uint32_t kCableNudgeCooldownMs = 15000;
+constexpr uint32_t kCableHealMaxTries = 5;
+constexpr uint32_t kCableRestMs = 30000;
 
 void CopyText(wchar_t* dst, int capacity, const wchar_t* src) {
   if (capacity <= 0) {
@@ -1164,6 +1170,7 @@ struct Engine::Impl {
   std::atomic<uint32_t> cableHeal{0};
   std::atomic<uint64_t> cableHeals[kVirtualStrips]{};
   std::atomic<uint64_t> cableNudges[kVirtualStrips]{};
+  uint32_t cableHealTries[kVirtualStrips]{};
   ULONGLONG cableLastNudgeMs[kVirtualStrips]{};
   uint64_t cableLastPacket[kVirtualStrips]{};
   uint32_t cableStallMs[kVirtualStrips]{};
@@ -1326,6 +1333,7 @@ struct Engine::Impl {
       cableSessionsSeen[i] = 0;
       cableHeals[i].store(0);
       cableNudges[i].store(0);
+      cableHealTries[i] = 0;
       cableLastNudgeMs[i] = 0;
     }
     playSpace = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -1903,11 +1911,10 @@ bool NudgeEndpointRender(const wchar_t* id) {
 // rendering into the endpoint regardless, and it is what the app-meter code
 // already relies on for the same reason.
 //
-// One caveat that matters: a loopback capture client creates a session of its
-// own, so this always returns at least one even on a completely idle endpoint.
-// The caller therefore has to require that the cable has already delivered
-// audio at least once, which is what separates "used to work, now dead" from
-// "nothing has ever played here".
+// One caveat that matters: this counts sessions, not audio. AnyMix's own
+// loopback capture client does not show up here, so a genuinely idle endpoint
+// reports zero and the watchdog leaves it alone, while an endpoint with a live
+// render session reports at least one and must be feeding the cable.
 bool EndpointHasSessions(const wchar_t* id, int& count) {
   count = 0;
   if (id == nullptr || id[0] == 0) {
@@ -1953,17 +1960,24 @@ void WatchLoopbackCables() {
     cableLastPacket[stream] = packets;
     if (advanced) {
       cableStallMs[stream] = 0;
+      // The cable is feeding again, so any failed attempt budget is spent and the
+      // cable is healthy from here on.
+      cableHealTries[stream] = 0;
       continue;
     }
     cableStallMs[stream] += 500;
-    if (cableStallMs[stream] < kCableStallMs ||
-        (cableLastHealMs[stream] != 0 && now - cableLastHealMs[stream] < kCableHealCooldownMs)) {
-      continue;
-    }
-    // Never arm on a cable that has delivered nothing since the engine started:
-    // an idle endpoint reports its own loopback session, so the stall alone
-    // cannot distinguish "never used" from "used to work, now dead".
-    if (packets == 0) {
+    // Out of budget: the race did not land within a few attempts, so stop.
+    // Retrying forever only grates on a strip that may not even be audible yet.
+    if (cableHealTries[stream] >= kCableHealMaxTries) {
+      if (cableLastHealMs[stream] != 0 && now - cableLastHealMs[stream] >= kCableRestMs) {
+        cableHealTries[stream] = 0;
+        cableStallMs[stream] = kCableStallMs;
+      } else {
+        continue;
+      }
+    } else if (cableStallMs[stream] < kCableStallMs ||
+               (cableLastHealMs[stream] != 0 &&
+                now - cableLastHealMs[stream] < kCableHealCooldownMs)) {
       continue;
     }
     // A dead client and an idle endpoint look identical from the capture side.
@@ -1974,8 +1988,9 @@ void WatchLoopbackCables() {
         EndpointHasSessions(loopId[stream], sessions) ? sessions : -1;
     if (sessions > 0) {
       heal |= 1u << stream;
-      // The nudge puts a real render client on the endpoint while it runs, so it
-      // is heard as a dip. Retry it far less often than the reopen.
+      cableHealTries[stream] += 1;
+      // The nudge is the audible one: a real render client on the endpoint for
+      // as long as it runs. Spend one per budget round, not per attempt.
       if (cableLastNudgeMs[stream] == 0 || now - cableLastNudgeMs[stream] >= kCableNudgeCooldownMs) {
         cableLastNudgeMs[stream] = now;
         if (NudgeEndpointRender(loopId[stream])) {
@@ -1992,8 +2007,8 @@ void WatchLoopbackCables() {
 }
 
 void WriteDiagLoop() {
-    // EndpointPeak needs COM. This thread has its own apartment, so initialize
-    // and release it here rather than assuming the audio thread's apartment.
+    // The loopback watchdog needs COM. This thread has its own apartment, so
+    // initialize and release it here rather than assuming the audio thread's.
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool comOwn = SUCCEEDED(comHr) && comHr != RPC_E_CHANGED_MODE;
     wchar_t path[MAX_PATH] = {};
@@ -2121,11 +2136,11 @@ void WriteDiagLoop() {
                       static_cast<unsigned long long>(loopFillAtPop[stream].load()),
                       loopReady[stream].load(),
                       loopId[stream][0] != 0 ? loopId[stream] : L"-");
-        std::fwprintf(file, L"cable %ls healed=%llu nudged=%llu stall=%u sessions=%d\n",
+        std::fwprintf(file, L"cable %ls healed=%llu nudged=%llu tries=%u stall=%u sessions=%d\n",
                       kVirtualDeviceNames[stream],
                       static_cast<unsigned long long>(cableHeals[stream].load()),
                       static_cast<unsigned long long>(cableNudges[stream].load()),
-                      cableStallMs[stream], cableSessionsSeen[stream]);
+                      cableHealTries[stream], cableStallMs[stream], cableSessionsSeen[stream]);
       }
       std::fflush(file);
       // Per-half-second deltas. The cumulative lines above mix the whole run
