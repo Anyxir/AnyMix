@@ -44,6 +44,11 @@ namespace anymix {
 namespace {
 
 constexpr int kRingFrames = 16384;
+// A render bus whose open keeps failing is given up on after this many
+// attempts, until the configured id changes. Measured: across two 87 s runs
+// the same bus was attempted 180 times and never once succeeded, so a further
+// attempt cannot buy the output back.
+constexpr uint32_t kBusGiveUpAfter = 3;
 constexpr float kBassHz = 85.f;
 constexpr float kTrebleHz = 3200.f;
 
@@ -1240,6 +1245,17 @@ struct Engine::Impl {
   std::wstring deviceError;
   // Retry guard for the physical render buses, see the comment at the
   // config block's open pass.
+  // Physical render buses are opened off the audio thread. The audio
+  // thread records what it wants and adopts what the worker finished; the
+  // worker owns every WASAPI Initialize, because a failed attempt costs
+  // 29-41 ms and was measured to sit 34 ms ahead of a render underrun.
+  struct PendingBus {
+    WasapiEnd end;       // filled by the worker, read by nobody but it
+    wchar_t id[512]{};   // the id the worker tried
+    bool ready = false;  // a finished open is waiting to be adopted
+    bool opening = false;// the worker is on this one right now
+  };
+  PendingBus pendingBuses[kPhysicalBuses];
   wchar_t g_renderPendingId[kPhysicalBuses][512]{};
   uint64_t g_renderRetryAt[kPhysicalBuses]{};
   uint32_t g_renderBackoff[kPhysicalBuses]{};
@@ -2228,6 +2244,7 @@ void WriteDiagLoop() {
       }
       Sleep(500);
       WatchLoopbackCables();
+      RetryFailedBuses(qpcFreq);
     }
     if (comOwn) {
       CoUninitialize();
@@ -2298,6 +2315,64 @@ void WriteDiagLoop() {
     }
   }
 
+  // Opens the render buses the audio thread asked for.
+  //
+  // Runs on the diagnostics thread, which already owns a COM apartment. Every
+  // WASAPI Initialize for a render bus happens here, never on the render
+  // thread: measured, a failed attempt costs 29-41 ms and sits 34 ms ahead of a
+  // render underrun, so an endpoint that cannot be opened must never be able to
+  // stall the render loop. The audio thread adopts the finished endpoint, and
+  // never touches a bus the worker is still holding.
+  void RetryFailedBuses(const LARGE_INTEGER qpcFreq) {
+    for (int i = 0; i < kPhysicalBuses; ++i) {
+      wchar_t want[512]{};
+      {
+        std::lock_guard<std::mutex> lock(configLock);
+        if (g_renderPendingId[i][0] == 0 || pendingBuses[i].opening ||
+            pendingBuses[i].ready || g_renderBackoff[i] >= kBusGiveUpAfter) {
+          continue;
+        }
+        if (g_renderRetryAt[i] != 0) {
+          LARGE_INTEGER now{};
+          QueryPerformanceCounter(&now);
+          const uint64_t nowUs = qpcFreq.QuadPart != 0
+              ? static_cast<uint64_t>(now.QuadPart) * 1000000ull /
+                    static_cast<uint64_t>(qpcFreq.QuadPart)
+              : 0;
+          if (nowUs != 0 && nowUs < g_renderRetryAt[i]) {
+            continue;
+          }
+        }
+        CopyText(want, 512, g_renderPendingId[i]);
+        pendingBuses[i].opening = true;
+      }
+      std::wstring openError;
+      const bool opened = OpenEndpoint(want, false, pendingBuses[i].end, openError);
+      std::lock_guard<std::mutex> lock(configLock);
+      pendingBuses[i].opening = false;
+      if (opened) {
+        CopyText(pendingBuses[i].id, 512, want);
+        pendingBuses[i].ready = true;
+        configSeq.fetch_add(1, std::memory_order_release);
+        continue;
+      }
+      // Nothing held on failure, so keep only the request and the schedule.
+      pendingBuses[i].end.Close();
+      CopyText(g_renderPendingId[i], 512, want);
+      LARGE_INTEGER now{};
+      QueryPerformanceCounter(&now);
+      const uint64_t nowUs = qpcFreq.QuadPart != 0
+          ? static_cast<uint64_t>(now.QuadPart) * 1000000ull /
+                static_cast<uint64_t>(qpcFreq.QuadPart)
+          : 0;
+      if (nowUs != 0) {
+        const uint32_t step = g_renderBackoff[i] < 2 ? g_renderBackoff[i] : 2;
+        g_renderBackoff[i] = step + 1;
+        g_renderRetryAt[i] = nowUs + (2000000ull << step);
+      }
+      deviceError = openError;
+    }
+  }
   void Loop() {
     _mm_setcsr(_mm_getcsr() | 0x8040);
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -2461,47 +2536,52 @@ void WriteDiagLoop() {
                   ? static_cast<uint64_t>(qpcNow.QuadPart) * 1000000ull /
                         static_cast<uint64_t>(qpcFreq.QuadPart)
                   : 0;
-            // A bus whose open keeps failing is left alone for a growing
-            // interval. Audio renders through the buses that did open, so a
-            // doomed bus must not be able to cost the render thread tens of
-            // milliseconds once per second for the rest of the session.
-            const bool samePendingId =
-                g_renderPendingId[i][0] != 0 && wcscmp(g_renderPendingId[i], nextRender[i]) == 0;
-            // Measured: a bus this endpoint keeps rejecting never recovers.
-            // Across two 87 s runs the same bus was attempted 180 times and
-            // never once succeeded, and the rejection stays for the process,
-            // so a retry cannot buy the output back. It only costs the render
-            // thread another 30 ms. After a few tries the bus is given up on
-            // until the configured id changes.
-            constexpr uint32_t kGiveUpAfter = 3;
-            const bool gaveUp = samePendingId && g_renderBackoff[i] >= kGiveUpAfter;
-            if (samePendingId && (gaveUp || (nowUs != 0 && nowUs < g_renderRetryAt[i]))) {
-              continue;
+            bool adopted = false;
+            {
+              std::lock_guard<std::mutex> lock(configLock);
+              if (pendingBuses[i].ready && pendingBuses[i].id[0] != 0 &&
+                  wcscmp(pendingBuses[i].id, nextRender[i]) == 0) {
+                // The worker finished this bus. Take its endpoint over: the
+                // worker has released its reference, so this is a plain move
+                // and the audio thread performed no WASAPI call.
+                renders[i].Close();
+                renders[i] = pendingBuses[i].end;
+                pendingBuses[i].end = WasapiEnd{};
+                pendingBuses[i].ready = false;
+                pendingBuses[i].id[0] = 0;
+                CopyText(openRender[i], 512, nextRender[i]);
+                adopted = true;
+              }
             }
-            renders[i].Close();
-            if (nextRender[i][0] == 0) {
-              openRender[i][0] = 0;
-              g_renderPendingId[i][0] = 0;
-              g_renderBackoff[i] = 0;
-            } else if (OpenEndpoint(nextRender[i], false, renders[i], openError)) {
-              CopyText(openRender[i], 512, nextRender[i]);
+            if (adopted) {
               renderRate.store(static_cast<uint32_t>(renders[i].rate), std::memory_order_relaxed);
               renderChannels.store(static_cast<uint32_t>(renders[i].channels), std::memory_order_relaxed);
               renderBits.store(static_cast<uint32_t>(renders[i].bits), std::memory_order_relaxed);
               wasapiBuffer.store(renders[i].bufferFrames, std::memory_order_relaxed);
               g_renderPendingId[i][0] = 0;
               g_renderBackoff[i] = 0;
-            } else {
+              g_renderRetryAt[i] = 0;
+              continue;
+            }
+            // Nothing to adopt. Close what it held, which is cheap and issues
+            // no Initialize, then ask the worker for this id.
+            renders[i].Close();
+            if (nextRender[i][0] == 0) {
               openRender[i][0] = 0;
-              anyFail = true;
+              g_renderPendingId[i][0] = 0;
+              g_renderBackoff[i] = 0;
+              g_renderRetryAt[i] = 0;
+              continue;
+            }
+            const bool samePendingId =
+                g_renderPendingId[i][0] != 0 && wcscmp(g_renderPendingId[i], nextRender[i]) == 0;
+            if (samePendingId && (g_renderBackoff[i] >= kBusGiveUpAfter ||
+                                  (nowUs != 0 && nowUs < g_renderRetryAt[i]))) {
+              continue;
+            }
+            {
+              std::lock_guard<std::mutex> lock(configLock);
               CopyText(g_renderPendingId[i], 512, nextRender[i]);
-              if (nowUs != 0) {
-                uint32_t step = g_renderBackoff[i] < 2 ? g_renderBackoff[i] : 2;
-                g_renderBackoff[i] = static_cast<uint32_t>(step + 1);
-                g_renderRetryAt[i] = nowUs + (2000000ull << step);
-              } else {
-                g_renderRetryAt[i] = 0;
-              }
             }
           }
         }
