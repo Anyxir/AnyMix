@@ -1,3 +1,4 @@
+#include "anymix/CableWatchdog.h"
 #include "anymix/Engine.h"
 
 #include "anymix/Bridge.h"
@@ -45,28 +46,6 @@ namespace {
 constexpr int kRingFrames = 16384;
 constexpr float kBassHz = 85.f;
 constexpr float kTrebleHz = 3200.f;
-// Loopback watchdog thresholds. A cable that has delivered no packet for this
-// long while its endpoint still reports a render session is declared dead:
-// WASAPI keeps returning S_OK from a client that no longer receives anything,
-// so only the endpoint's session list can tell a broken client from a silent
-// source. The peak meter cannot: ASIOVADPRO drives it from the loopback itself.
-//
-// Recovery is a race against the driver, not a guarantee. ASIOVADPRO only feeds
-// an already-open loopback with render clients that start after it, so a cable
-// opened while a client was already playing stays dead until the driver re-wires
-// the stream. Reopening the capture client and nudging the endpoint's render
-// client set are the only two levers available.
-//
-// Both are audible: the reopen clears the strip's ring, and the nudge puts a
-// real (silent) render client on the endpoint, which the app hears as a dip.
-// That is why recovery is budgeted. A short burst of attempts is enough to win
-// the race, and if it does not land, retrying forever only grates, so the cable
-// goes quiet for a while and comes back later on its own.
-constexpr uint32_t kCableStallMs = 2000;
-constexpr uint32_t kCableHealCooldownMs = 2000;
-constexpr uint32_t kCableNudgeCooldownMs = 15000;
-constexpr uint32_t kCableHealMaxTries = 5;
-constexpr uint32_t kCableRestMs = 30000;
 
 void CopyText(wchar_t* dst, int capacity, const wchar_t* src) {
   if (capacity <= 0) {
@@ -893,7 +872,7 @@ class LinkClient {
     if (driver_->lpVtbl->init(driver_, GetDesktopWindow()) == 0) {
       char error[128] = {};
       driver_->lpVtbl->getErrorMessage(driver_, error);
-      Fail(note, L"ASIO Link Pro n'a pas dÃ©marrÃ©. Laisse Start ASIO allumÃ©.");
+      Fail(note, L"ASIO Link Pro n'a pas d+®marr+®. Laisse Start ASIO allum+®.");
       driver_->lpVtbl->Release(driver_);
       driver_ = nullptr;
       return false;
@@ -907,7 +886,7 @@ class LinkClient {
     long inputs = 0;
     long outputs = 0;
     if (driver_->lpVtbl->getChannels(driver_, &inputs, &outputs) != 0 || outputs < 10) {
-      Fail(note, L"ASIO Link Pro n'a pas 10 sorties. Laisse le cÃ¢ble VB en 16 canaux.");
+      Fail(note, L"ASIO Link Pro n'a pas 10 sorties. Laisse le c+óble VB en 16 canaux.");
       driver_->lpVtbl->Release(driver_);
       driver_ = nullptr;
       return false;
@@ -953,7 +932,7 @@ class LinkClient {
     }
     if (created != 0) {
       wchar_t text[160];
-      wsprintfW(text, L"ASIO Link Pro a refusÃ© les buffers (%ld).", created);
+      wsprintfW(text, L"ASIO Link Pro a refus+® les buffers (%ld).", created);
       Fail(note, text);
       gLink = nullptr;
       driver_->lpVtbl->Release(driver_);
@@ -972,7 +951,7 @@ class LinkClient {
     }
     readyOk_ = true;
     if (driver_->lpVtbl->start(driver_) != 0) {
-      Fail(note, L"ASIO Link Pro n'a pas acceptÃ© B1 Ã  B5.");
+      Fail(note, L"ASIO Link Pro n'a pas accept+® B1 +á B5.");
       driver_->lpVtbl->disposeBuffers(driver_);
       driver_->lpVtbl->Release(driver_);
       driver_ = nullptr;
@@ -1259,6 +1238,11 @@ struct Engine::Impl {
   std::thread recordThread;
 
   std::wstring deviceError;
+  // Retry guard for the physical render buses, see the comment at the
+  // config block's open pass.
+  wchar_t g_renderPendingId[kPhysicalBuses][512]{};
+  uint64_t g_renderRetryAt[kPhysicalBuses]{};
+  uint32_t g_renderBackoff[kPhysicalBuses]{};
   wchar_t cableNote[160]{};
   wchar_t linkNote[160]{};
   std::atomic<int> vadOpen{0};
@@ -1915,7 +1899,7 @@ bool NudgeEndpointRender(const wchar_t* id) {
 // loopback capture client does not show up here, so a genuinely idle endpoint
 // reports zero and the watchdog leaves it alone, while an endpoint with a live
 // render session reports at least one and must be feeding the cable.
-bool EndpointHasSessions(const wchar_t* id, int& count) {
+static bool EndpointHasSessions(const wchar_t* id, int& count) {
   count = 0;
   if (id == nullptr || id[0] == 0) {
     return false;
@@ -1944,61 +1928,71 @@ bool EndpointHasSessions(const wchar_t* id, int& count) {
   if (manager->GetSessionEnumerator(&sessions) == S_OK && sessions != nullptr) {
     int total = 0;
     listed = sessions->GetCount(&total);
-    count = total;
+    if (listed == S_OK) {
+      const DWORD selfPid = GetCurrentProcessId();
+      for (int i = 0; i < total; ++i) {
+        IAudioSessionControl* control = nullptr;
+        if (FAILED(sessions->GetSession(i, &control)) || control == nullptr) {
+          continue;
+        }
+        AudioSessionState state = AudioSessionStateExpired;
+        control->GetState(&state);
+        IAudioSessionControl2* control2 = nullptr;
+        DWORD pid = 0;
+        if (SUCCEEDED(control->QueryInterface(__uuidof(IAudioSessionControl2),
+                                              reinterpret_cast<void**>(&control2))) &&
+            control2 != nullptr) {
+          control2->GetProcessId(&pid);
+          control2->Release();
+        }
+        if (anymix::SessionMeansRenderer(static_cast<uint32_t>(state),
+                                         static_cast<uint32_t>(pid),
+                                         static_cast<uint32_t>(selfPid))) {
+          ++count;
+        }
+        control->Release();
+      }
+    }
     sessions->Release();
   }
   manager->Release();
   return listed == S_OK;
 }
 
+// COM wrapper for the watchdog's session probe. -1 marks a failed probe, which
+// is what StepCableWatchdog needs to tell "no sessions" from "could not ask".
+// Static, so it can be handed to the decision as a plain function pointer.
+static int ProbeEndpointSessions(const wchar_t* id) {
+  int count = 0;
+  return EndpointHasSessions(id, count) ? count : -1;
+}
+
 void WatchLoopbackCables() {
-  const ULONGLONG now = GetTickCount64();
+  const uint64_t now = GetTickCount64();
   uint32_t heal = 0;
   for (int stream = 0; stream < kVirtualStrips; ++stream) {
+    CableWatchState state{};
+    state.lastPacket = cableLastPacket[stream];
+    state.stallMs = cableStallMs[stream];
+    state.healTries = cableHealTries[stream];
+    state.lastHealMs = cableLastHealMs[stream];
+    state.sessionsSeen = cableSessionsSeen[stream];
+
     const uint64_t packets = loopPacket[stream].load(std::memory_order_relaxed);
-    const bool advanced = packets != cableLastPacket[stream];
+    const CableWatchStep step =
+        StepCableWatchdog(packets, state, now, loopId[stream], &ProbeEndpointSessions);
+
     cableLastPacket[stream] = packets;
-    if (advanced) {
-      cableStallMs[stream] = 0;
-      // The cable is feeding again, so any failed attempt budget is spent and the
-      // cable is healthy from here on.
-      cableHealTries[stream] = 0;
-      continue;
+    cableStallMs[stream] = step.stallMs;
+    cableHealTries[stream] = step.healTries;
+    cableLastHealMs[stream] = step.lastHealMs;
+    // Written only when the probe actually ran, so a skipped step leaves the
+    // previous reading in place just as the inlined loop did.
+    if (step.probed) {
+      cableSessionsSeen[stream] = step.sessionsSeen;
     }
-    cableStallMs[stream] += 500;
-    // Out of budget: the race did not land within a few attempts, so stop.
-    // Retrying forever only grates on a strip that may not even be audible yet.
-    if (cableHealTries[stream] >= kCableHealMaxTries) {
-      if (cableLastHealMs[stream] != 0 && now - cableLastHealMs[stream] >= kCableRestMs) {
-        cableHealTries[stream] = 0;
-        cableStallMs[stream] = kCableStallMs;
-      } else {
-        continue;
-      }
-    } else if (cableStallMs[stream] < kCableStallMs ||
-               (cableLastHealMs[stream] != 0 &&
-                now - cableLastHealMs[stream] < kCableHealCooldownMs)) {
-      continue;
-    }
-    // A dead client and an idle endpoint look identical from the capture side.
-    // Only the endpoint's session list can separate them, so never nudge an
-    // endpoint on suspicion alone: that would churn idle endpoints forever.
-    int sessions = 0;
-    cableSessionsSeen[stream] =
-        EndpointHasSessions(loopId[stream], sessions) ? sessions : -1;
-    if (sessions > 0) {
+    if (step.heal) {
       heal |= 1u << stream;
-      cableHealTries[stream] += 1;
-      // The nudge is the audible one: a real render client on the endpoint for
-      // as long as it runs. Spend one per budget round, not per attempt.
-      if (cableLastNudgeMs[stream] == 0 || now - cableLastNudgeMs[stream] >= kCableNudgeCooldownMs) {
-        cableLastNudgeMs[stream] = now;
-        if (NudgeEndpointRender(loopId[stream])) {
-          cableNudges[stream].fetch_add(1, std::memory_order_relaxed);
-        }
-      }
-      cableStallMs[stream] = 0;
-      cableLastHealMs[stream] = now;
     }
   }
   if (heal != 0) {
@@ -2345,14 +2339,14 @@ void WriteDiagLoop() {
       // Bus fader smoothing state, same 24-sample GainRamp the strips use.
       // Audio-thread-local: this Storage is created fresh by every Loop()
       // invocation (one per engine Start), used only by the render thread, and
-      // never shared â€” so a restarted engine starts from default ramp state by
+      // never shared ÔÇö so a restarted engine starts from default ramp state by
       // construction. Plain data: no allocation, no locks, no atomics on the
       // audio path.
       GainRamp busGainRamp[kBuses];
       // Mic fader smoothing state, same 24-sample GainRamp the strips and the
       // buses use. Audio-thread-local under the same rules as busGainRamp:
       // created fresh by every Loop(), used only by the render thread, plain
-      // data â€” no allocation, no locks, no atomics on the audio path. It is
+      // data ÔÇö no allocation, no locks, no atomics on the audio path. It is
       // what the capture loop's instant per-block multiply (the C1 click on
       // the mini-player's mic fader) was replaced with.
       GainRamp micGainRamp[kMicStrips];
@@ -2441,20 +2435,73 @@ void WriteDiagLoop() {
             }
           }
         }
+// A reconfigured bus means the user changed something on the Devices page, so
+        // the buses that were given up on get their budget back: the change may
+        // well have been the thing that unblocked them. A bus that only differs
+        // because its own open failed does not count, because that difference is
+        // present on every pass and would rearm every second.
+        bool busSetChanged = false;
+        for (int i = 0; i < kPhysicalBuses; ++i) {
+          if (openRender[i][0] != 0 && wcscmp(nextRender[i], openRender[i]) != 0) {
+            busSetChanged = true;
+          }
+        }
+        if (busSetChanged) {
+          for (int i = 0; i < kPhysicalBuses; ++i) {
+            g_renderPendingId[i][0] = 0;
+            g_renderBackoff[i] = 0;
+            g_renderRetryAt[i] = 0;
+          }
+        }
         for (int i = 0; i < kPhysicalBuses; ++i) {
           if (wcscmp(nextRender[i], openRender[i]) != 0) {
+            LARGE_INTEGER qpcNow{};
+            QueryPerformanceCounter(&qpcNow);
+            const uint64_t nowUs = qpcFreq.QuadPart != 0
+                  ? static_cast<uint64_t>(qpcNow.QuadPart) * 1000000ull /
+                        static_cast<uint64_t>(qpcFreq.QuadPart)
+                  : 0;
+            // A bus whose open keeps failing is left alone for a growing
+            // interval. Audio renders through the buses that did open, so a
+            // doomed bus must not be able to cost the render thread tens of
+            // milliseconds once per second for the rest of the session.
+            const bool samePendingId =
+                g_renderPendingId[i][0] != 0 && wcscmp(g_renderPendingId[i], nextRender[i]) == 0;
+            // Measured: a bus this endpoint keeps rejecting never recovers.
+            // Across two 87 s runs the same bus was attempted 180 times and
+            // never once succeeded, and the rejection stays for the process,
+            // so a retry cannot buy the output back. It only costs the render
+            // thread another 30 ms. After a few tries the bus is given up on
+            // until the configured id changes.
+            constexpr uint32_t kGiveUpAfter = 3;
+            const bool gaveUp = samePendingId && g_renderBackoff[i] >= kGiveUpAfter;
+            if (samePendingId && (gaveUp || (nowUs != 0 && nowUs < g_renderRetryAt[i]))) {
+              continue;
+            }
             renders[i].Close();
             if (nextRender[i][0] == 0) {
               openRender[i][0] = 0;
+              g_renderPendingId[i][0] = 0;
+              g_renderBackoff[i] = 0;
             } else if (OpenEndpoint(nextRender[i], false, renders[i], openError)) {
               CopyText(openRender[i], 512, nextRender[i]);
               renderRate.store(static_cast<uint32_t>(renders[i].rate), std::memory_order_relaxed);
               renderChannels.store(static_cast<uint32_t>(renders[i].channels), std::memory_order_relaxed);
               renderBits.store(static_cast<uint32_t>(renders[i].bits), std::memory_order_relaxed);
               wasapiBuffer.store(renders[i].bufferFrames, std::memory_order_relaxed);
+              g_renderPendingId[i][0] = 0;
+              g_renderBackoff[i] = 0;
             } else {
               openRender[i][0] = 0;
               anyFail = true;
+              CopyText(g_renderPendingId[i], 512, nextRender[i]);
+              if (nowUs != 0) {
+                uint32_t step = g_renderBackoff[i] < 2 ? g_renderBackoff[i] : 2;
+                g_renderBackoff[i] = static_cast<uint32_t>(step + 1);
+                g_renderRetryAt[i] = nowUs + (2000000ull << step);
+              } else {
+                g_renderRetryAt[i] = 0;
+              }
             }
           }
         }
@@ -2783,7 +2830,7 @@ void WriteDiagLoop() {
         // Fast path kept from the old `micGain != 1.f` guard, but it cannot
         // skip ramp samples: any pending ramp forces the loop (samplesLeft >
         // 0), and at rest multiplying by exactly 1.f is a bit-exact no-op
-        // â€” same structure as the bus loop's guard.
+        // ÔÇö same structure as the bus loop's guard.
         if (ramp.applied != 1.f || ramp.samplesLeft > 0) {
           for (int f = 0; f < static_cast<int>(frames); ++f) {
             if (ramp.samplesLeft > 0) {
