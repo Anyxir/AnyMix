@@ -6666,6 +6666,16 @@ LRESULT CALLBACK MiniProc(HWND window, UINT message, WPARAM wparam, LPARAM lpara
         InvalidateRect(window, nullptr, FALSE);
       } else if (id == 5511) {
         LeaveMini();
+      } else if (id >= kMiniRouteBase && id < kMiniRouteBase + 5 * anymix::kBuses) {
+        // Same write path as the big mixer and its 1..5 shortcut: flip the flag,
+        // tell the engine, save. Both windows paint from g_strip, so the other
+        // window shows the change on its next repaint.
+        const int track = (id - kMiniRouteBase) / anymix::kBuses;
+        const int bus = (id - kMiniRouteBase) % anymix::kBuses;
+        if (track >= 0 && track < 5) {
+          ToggleRoute(kMiniOrder[track], bus);
+          InvalidateRect(window, nullptr, FALSE);
+        }
       } else if (id == 4181) {
         SelectMode(1);
       } else if (id == 4182) {
