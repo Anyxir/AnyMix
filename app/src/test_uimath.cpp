@@ -55,10 +55,10 @@ void RunUiMathTests() {
 
   Expect(anymix::ui::MiniTrackTop(0) == anymix::ui::kMiniStripTop,
          "MiniTrackTop starts at the first track");
-  Expect(anymix::ui::MiniTrackTop(4) == 102 + 4 * 68,
-         "MiniTrackTop places the fifth track at 374");
-  Expect(anymix::ui::MiniTrackTop(4) + anymix::ui::kMiniTrackPitch == 442,
-         "the fifth track block ends at 442");
+  Expect(anymix::ui::MiniTrackTop(4) == 102 + 4 * 76,
+         "MiniTrackTop places the fifth track at 406");
+  Expect(anymix::ui::MiniTrackTop(4) + anymix::ui::kMiniTrackPitch == 482,
+         "the fifth track block ends at 482");
   Expect(anymix::ui::MiniBusButtonW(320) == 27,
          "MiniBusButtonW fits ten buttons across a 320 px player");
   Expect(anymix::ui::MiniBusButtonLeft(0, 320) == 16,
@@ -79,6 +79,8 @@ void RunUiMathTests() {
   Expect(anymix::ui::MiniBusRowTop(0) + anymix::ui::kMiniBusRowH <=
              anymix::ui::MiniTrackTop(0) + anymix::ui::kMiniTrackPitch,
          "the route row stays inside its track block");
-  Expect(anymix::ui::MiniBusRowTop(4) + anymix::ui::kMiniBusRowH <= 508 - 52,
+  Expect(anymix::ui::MiniTrackTop(1) - (anymix::ui::MiniBusRowTop(0) + anymix::ui::kMiniBusRowH) == 8,
+         "the route row leaves 8 px before the next track icon");
+  Expect(anymix::ui::MiniBusRowTop(4) + anymix::ui::kMiniBusRowH <= 544 - 52,
          "the last route row clears the mute button");
 }

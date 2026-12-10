@@ -56,10 +56,11 @@ inline float MeterClampDb(float db) {
 }
 
 // Mini player track block, shared by paint, fader drag and hit test so the
-// three cannot drift apart. Inside the 68 px pitch: label row 0-20, level
-// meter 22-28, fader 32-44 (the knob is 12 tall), route row 48-68.
+// three cannot drift apart. Inside the 76 px pitch: label row 0-20, level
+// meter 22-28, fader 32-44 (the knob is 12 tall), route row 48-68, then 8 px
+// of air before the next track's icon row.
 inline constexpr int kMiniStripTop = 102;
-inline constexpr int kMiniTrackPitch = 68;
+inline constexpr int kMiniTrackPitch = 76;
 inline constexpr int kMiniTrackMargin = 16;
 inline constexpr int kMiniBusRowH = 20;
 inline constexpr int kMiniBusGap = 2;

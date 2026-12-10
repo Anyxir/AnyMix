@@ -6377,12 +6377,16 @@ void CaptionRects(int width, RECT& miniR, RECT& minR, RECT& maxR, RECT& closeR) 
 }
 
 const int kMiniOrder[5] = {anymix::kGame, anymix::kChat, anymix::kMusic, anymix::kAux, anymix::kMic1};
+// Hit ids for the route row under each mini track: 5600 + track * 10 + bus.
+// The block 5600..5649 is free: modes use 4181-4184, faders 5500-5504, mute 5510,
+// the back button 5511.
+constexpr int kMiniRouteBase = 5600;
 const wchar_t* kMiniLabels[5] = {L"GAME", L"CHAT", L"MUSIC", L"AUX", L"MIC"};
 constexpr int kMiniW = 320;
-// Five 68 px track blocks under a 102 px header, a 14 px gap, then the 36 px
-// mute button and a 16 px bottom margin. The last route row ends at 442, so the
-// mute button starting at 456 never touches it.
-constexpr int kMiniH = 508;
+// Five 76 px track blocks under a 102 px header, then the mute button and a
+// 16 px bottom margin. The last route row ends at 474, so the mute button
+// starting at 492 never touches it.
+constexpr int kMiniH = 544;
 constexpr int kMiniLogoH = 62;
 constexpr int kMiniModeTop = 70;
 
@@ -6515,6 +6519,17 @@ void PaintMini(HWND window) {
     Text(g, dbText, R(w - 52, y, 40, 20), pal.dim, 12, true);
     AddHot(R(slider.left, slider.top - 4, slider.right - slider.left, 20), 5500 + i,
            L"Volume, -60 to +24 dB. Double-click returns to 0 dB.");
+    for (int bus = 0; bus < anymix::kBuses; ++bus) {
+      const int bw = anymix::ui::MiniBusButtonW(w);
+      RECT btn = R(anymix::ui::MiniBusButtonLeft(bus, w), anymix::ui::MiniBusRowTop(i), bw,
+                   anymix::ui::kMiniBusRowH);
+      DrawButton(g, btn, anymix::kBusNames[bus], g_strip[strip].route[bus],
+                 bus < anymix::kPhysicalBuses ? pal.accent : pal.solo, pal,
+                 g_miniHover == kMiniRouteBase + i * anymix::kBuses + bus, 9.f);
+      wchar_t tip[64];
+      wsprintfW(tip, L"Route %s to %s.", StripLabel(strip), anymix::kBusNames[bus]);
+      AddHot(btn, kMiniRouteBase + i * anymix::kBuses + bus, tip);
+    }
   }
   const bool muted = g_strip[anymix::kMic1].mute;
   RECT mute = R(16, h - 52, w - 32, 36);
