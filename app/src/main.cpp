@@ -3222,12 +3222,19 @@ void Paint(HWND window) {
   FillRR(g, R(0, 0, side, h), 0, pal.bar);
   RECT logoBox = wide ? R(8, 8, side - 16, 108) : R(6, 8, side - 12, side - 12);
   DrawLogo(g, wide ? g_logoLong : g_logo, logoBox);
-  const wchar_t* names[kPageCount] = {L"Mixer", L"Routing", L"Devices", L"Applications", L"Recorder", L"ASIO",
-                                      L"Settings", L"VST"};
-  const wchar_t* shortNames[kPageCount] = {L"Mix", L"Map", L"Dev", L"App", L"Rec", L"ASIO", L"Set", L"VST"};
-  const Page navOrder[kPageCount] = {kMixer, kRouting, kVst, kDevices, kApps, kRecord, kAsio, kSettings};
-  for (int i = 0; i < kPageCount; ++i) {
-    const int page = navOrder[i];
+  struct NavItem {
+    Page page;
+    const wchar_t* name;
+    const wchar_t* shortName;
+  };
+  const NavItem nav[] = {
+      {kMixer, L"Mixer", L"Mix"},       {kRouting, L"Routing", L"Map"},   {kVst, L"VST", L"VST"},
+      {kDevices, L"Devices", L"Dev"},   {kApps, L"Applications", L"App"}, {kRecord, L"Recorder", L"Rec"},
+      {kSettings, L"Settings", L"Set"},
+  };
+  const int navCount = static_cast<int>(sizeof(nav) / sizeof(nav[0]));
+  for (int i = 0; i < navCount; ++i) {
+    const int page = nav[i].page;
     RECT item = R(10, (wide ? 126 : 80) + i * 36, side - 20, 32);
     const bool on = g_page == static_cast<Page>(page);
     const float mix = g_navMix[page];
@@ -3238,9 +3245,9 @@ void Paint(HWND window) {
       Gdiplus::SolidBrush markBrush(pal.accent);
       g.FillRectangle(&markBrush, item.left, item.top + 6, 3, item.bottom - item.top - 12);
     }
-    Text(g, wide ? names[page] : shortNames[page], R(item.left + 12, item.top, item.right - item.left - 16, 32),
+    Text(g, wide ? nav[i].name : nav[i].shortName, R(item.left + 12, item.top, item.right - item.left - 16, 32),
          on ? pal.text : pal.dim, 13, false);
-    AddHot(item, NavId(page), names[page]);
+    AddHot(item, NavId(page), nav[i].name);
   }
   RECT dark = wide ? R(12, h - 92, (side - 28) / 2, 26) : R(8, h - 118, side - 16, 24);
   RECT light = wide ? R(dark.right + 4, h - 92, (side - 28) / 2, 26) : R(8, h - 90, side - 16, 24);
@@ -3348,8 +3355,6 @@ void Paint(HWND window) {
       PaintApps(g, page, pal);
     } else if (g_page == kRecord) {
       PaintRecord(g, page, pal);
-    } else if (g_page == kAsio) {
-      PaintAsio(g, page, pal);
     } else if (g_page == kVst) {
       PaintVst(g, page, pal);
     } else {
@@ -4085,7 +4090,7 @@ void LoadState() {
     g_closeToTray = blob.closeToTray != 0;
     g_recBus = std::max(0, std::min(anymix::kBuses - 1, static_cast<int>(blob.recBus)));
     g_recFormat = std::max(0, std::min(kRecFormatCount - 1, static_cast<int>(blob.recFormat)));
-    if (blob.page >= 0 && blob.page < kPageCount) {
+    if (blob.page >= 0 && blob.page < kPageCount && blob.page != kAsio) {
       g_page = static_cast<Page>(blob.page);
     }
     if (blob.folder[0] != 0) {
