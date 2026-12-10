@@ -6379,14 +6379,15 @@ void CaptionRects(int width, RECT& miniR, RECT& minR, RECT& maxR, RECT& closeR) 
 const int kMiniOrder[5] = {anymix::kGame, anymix::kChat, anymix::kMusic, anymix::kAux, anymix::kMic1};
 const wchar_t* kMiniLabels[5] = {L"GAME", L"CHAT", L"MUSIC", L"AUX", L"MIC"};
 constexpr int kMiniW = 320;
-constexpr int kMiniH = 408;
+// Five 68 px track blocks under a 102 px header, a 14 px gap, then the 36 px
+// mute button and a 16 px bottom margin. The last route row ends at 442, so the
+// mute button starting at 456 never touches it.
+constexpr int kMiniH = 508;
 constexpr int kMiniLogoH = 62;
 constexpr int kMiniModeTop = 70;
-constexpr int kMiniStripTop = 102;
 
 void MiniSliderRect(int index, int width, RECT& slider) {
-  const int y = kMiniStripTop + index * 48;
-  slider = R(16, y + 34, std::max(40, width - 32), 12);
+  slider = R(16, anymix::ui::MiniFaderTop(index), std::max(40, width - 32), 12);
 }
 
 void GainFromMini(int index, int x) {
@@ -6480,7 +6481,7 @@ void PaintMini(HWND window) {
   AddHot(save, 4184, g_mode == 1 ? L"Save Valorant" : g_mode == 2 ? L"Save Fortnite" : L"Save Chill");
   for (int i = 0; i < 5; ++i) {
     const int strip = kMiniOrder[i];
-    const int y = kMiniStripTop + i * 48;
+    const int y = anymix::ui::MiniTrackTop(i);
     DrawIcon(g, strip, 14.f, static_cast<float>(y + 1), 18.f, pal.text);
     Text(g, kMiniLabels[i], R(38, y, 120, 20), pal.text, 12, false);
     if (strip == anymix::kMic1) {

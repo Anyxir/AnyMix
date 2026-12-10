@@ -55,4 +55,26 @@ inline float MeterClampDb(float db) {
   return std::max(kMeterMinDb, std::min(kMeterMaxDb, db));
 }
 
+// Mini player track block, shared by paint, fader drag and hit test so the
+// three cannot drift apart. Inside the 68 px pitch: label row 0-20, level
+// meter 22-28, fader 32-44 (the knob is 12 tall), route row 48-68.
+inline constexpr int kMiniStripTop = 102;
+inline constexpr int kMiniTrackPitch = 68;
+inline constexpr int kMiniTrackMargin = 16;
+inline constexpr int kMiniBusRowH = 20;
+inline constexpr int kMiniBusGap = 2;
+inline constexpr int kMiniBuses = 10;
+
+inline int MiniTrackTop(int track) { return kMiniStripTop + track * kMiniTrackPitch; }
+inline int MiniMeterTop(int track) { return MiniTrackTop(track) + 22; }
+inline int MiniFaderTop(int track) { return MiniTrackTop(track) + 32; }
+inline int MiniBusRowTop(int track) { return MiniTrackTop(track) + 48; }
+inline int MiniBusButtonW(int width) {
+  const int usable = width - kMiniTrackMargin * 2;
+  return std::max(8, (usable - kMiniBusGap * (kMiniBuses - 1)) / kMiniBuses);
+}
+inline int MiniBusButtonLeft(int bus, int width) {
+  return kMiniTrackMargin + bus * (MiniBusButtonW(width) + kMiniBusGap);
+}
+
 }  // namespace anymix::ui

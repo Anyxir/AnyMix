@@ -52,4 +52,33 @@ void RunUiMathTests() {
   ExpectText(out, L"-inf", "FormatGainDb prints -inf below the fader floor");
   anymix::ui::FormatGainDb(24.f, out, 16);
   ExpectText(out, L"+24.0", "FormatGainDb prints +24.0 at the fader ceiling");
+
+  Expect(anymix::ui::MiniTrackTop(0) == anymix::ui::kMiniStripTop,
+         "MiniTrackTop starts at the first track");
+  Expect(anymix::ui::MiniTrackTop(4) == 102 + 4 * 68,
+         "MiniTrackTop places the fifth track at 374");
+  Expect(anymix::ui::MiniTrackTop(4) + anymix::ui::kMiniTrackPitch == 442,
+         "the fifth track block ends at 442");
+  Expect(anymix::ui::MiniBusButtonW(320) == 27,
+         "MiniBusButtonW fits ten buttons across a 320 px player");
+  Expect(anymix::ui::MiniBusButtonLeft(0, 320) == 16,
+         "MiniBusButtonLeft starts at the left margin");
+  Expect(anymix::ui::MiniBusButtonLeft(9, 320) + anymix::ui::MiniBusButtonW(320) == 304,
+         "the last button ends at the right margin");
+  bool gapsEven = true;
+  for (int bus = 1; bus < anymix::ui::kMiniBuses; ++bus) {
+    const int gap = anymix::ui::MiniBusButtonLeft(bus, 320) -
+                    (anymix::ui::MiniBusButtonLeft(bus - 1, 320) + anymix::ui::MiniBusButtonW(320));
+    if (gap != anymix::ui::kMiniBusGap) {
+      gapsEven = false;
+    }
+  }
+  Expect(gapsEven, "the ten route buttons keep an even gap");
+  Expect(anymix::ui::MiniBusRowTop(0) >= anymix::ui::MiniFaderTop(0) + 12,
+         "the route row clears the fader knob");
+  Expect(anymix::ui::MiniBusRowTop(0) + anymix::ui::kMiniBusRowH <=
+             anymix::ui::MiniTrackTop(0) + anymix::ui::kMiniTrackPitch,
+         "the route row stays inside its track block");
+  Expect(anymix::ui::MiniBusRowTop(4) + anymix::ui::kMiniBusRowH <= 508 - 52,
+         "the last route row clears the mute button");
 }
