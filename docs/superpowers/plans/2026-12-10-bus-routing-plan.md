@@ -179,3 +179,52 @@ Expected: the three tracked logs return to their committed content, so a run doe
 - [ ] **Step 5: Report, do not commit**
 
 No commit in this task. Report the three measurements against their expected values, and state plainly which of them moved. If `written` is not 0 with nothing routed, stop and say so rather than proceeding.
+
+---
+
+### Task 4: One entry point in the test gate, so the engine tests actually run
+
+**Files:**
+- Modify: `app/src/test_cable_watchdog.cpp:347-349` (remove its `main`)
+- Modify: `app/src/selftest.cpp:579` (call the watchdog suite from `wmain`)
+- Modify: `build_msvc.bat:41` (drop the now-redundant single-suite target)
+- Test: the whole gate binary itself.
+
+**Interfaces:**
+- Consumes: `int RunCableWatchdogTests()` from `test_cable_watchdog.cpp`, already defined at line 325.
+- Produces: `anymix_test.exe` runs every suite, and its pass count is the real count.
+
+- [ ] **Step 1: Watch the gate lie, before changing it**
+
+Run: `cd build && anymix_test.exe`, and count the `PASS` lines.
+Expected: 64. Then run the same binary built with `test_cable_watchdog.cpp`'s `main` renamed away, and count again.
+Expected: 140. Write both numbers down; they are the evidence for this task.
+
+- [ ] **Step 2: Remove the second entry point**
+
+In `app/src/test_cable_watchdog.cpp`, delete the `int main()` that calls `RunCableWatchdogTests()`. Keep `RunCableWatchdogTests()` itself, exactly as it is. The linker currently picks `mainCRTStartup` over `wmain`, so this `main` is what has been silencing every engine test.
+
+- [ ] **Step 3: Call the watchdog suite from the real entry point**
+
+In `app/src/selftest.cpp`, in `wmain`, after `RunMeterTests();`, add a call to `RunCableWatchdogTests()`. Declare it if it is not already visible there. `RunEngineTests` and `RunCableWatchdogTests` return different types; make the call site aggregate both without changing either function's signature.
+
+- [ ] **Step 4: Drop the redundant target**
+
+In `build_msvc.bat`, remove the line that builds `cable_watchdog_test.exe` from `test_cable_watchdog.cpp` alone. With one entry point there can no longer be two gate binaries; keep the build simple by keeping one.
+
+- [ ] **Step 5: Run the gate and confirm both suites ran**
+
+Run: `cd build && anymix_test.exe`
+Expected: 140 PASS / 0 FAIL, and the output must contain watchdog assertion names (for example "a stalled cable with sessions is healed") as well as engine ones. If the count is 64 again, the entry point did not change.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add app/src/test_cable_watchdog.cpp app/src/selftest.cpp build_msvc.bat
+git commit -m "Run every test suite in the one gate binary
+
+anymix_test.exe linked two entry points and the linker picked mainCRTStartup,
+so the watchdog main won and RunEngineTests never executed. The gate has been
+reporting 64 passing assertions when the tree holds 140. One entry point now
+runs both, and the redundant single-suite target is gone."
+```
