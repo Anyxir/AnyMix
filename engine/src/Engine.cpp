@@ -2607,6 +2607,10 @@ void WriteDiagLoop() {
       uint32_t renderSpace = 0;
       bool renderOpen = false;
       bool renderNeeds = false;
+      // True when an open render endpoint has run dry. That is the endpoint
+      // telling us it consumed everything we gave it, which is the only
+      // evidence available when the pacing budget below has gone quiet.
+      bool renderStarved = false;
       for (int i = 0; i < kPhysicalBuses; ++i) {
         if (!renders[i].open) {
           continue;
@@ -2617,6 +2621,7 @@ void WriteDiagLoop() {
           continue;
         }
         if (padding == 0) {
+          renderStarved = true;
           renderUnderruns.fetch_add(1, std::memory_order_relaxed);
           if (renderPrimed) {
             wasapiZeroCount.fetch_add(1, std::memory_order_relaxed);
@@ -2843,7 +2848,14 @@ void WriteDiagLoop() {
           slowest = 0;
         }
         const uint64_t allowed = slowest + static_cast<uint64_t>(frames);
-        if (paceSent >= allowed) {
+        // The budget is slowest-device-consumption plus what we are about to
+        // send, and deviceTaken only advances when something is actually
+        // written. Zeroing frames here stops the writes, which stops
+        // deviceTaken, which keeps the budget at zero: a livelock that leaves
+        // the open endpoint permanently empty. A dry endpoint is proof the
+        // device already consumed what it was given, so the budget is re-armed
+        // rather than trusted.
+        if (paceSent >= allowed && !renderStarved) {
           frames = 0;
         } else if (paceSent + static_cast<uint64_t>(frames) > allowed) {
           frames = static_cast<uint32_t>(allowed - paceSent);
