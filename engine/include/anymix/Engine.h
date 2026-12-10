@@ -49,6 +49,7 @@ class Engine {
   void SetGateLevel(int strip, float level);
   bool GateOpen(int strip) const;
   void SetRoute(int strip, int bus, bool on);
+  uint16_t StripRouteMask(int strip) const;
 
   float Peak(int strip) const;
   void PeakStereo(int strip, float& left, float& right) const;

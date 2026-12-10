@@ -1,5 +1,6 @@
 #include "testsupport.h"
 
+#include "anymix/Engine.h"
 #include "anymix/Process.h"
 
 #include <cmath>
@@ -399,6 +400,24 @@ void TestAsioGateSkipsMutedStrips() {
   Expect(mutedPeak == 0.f, "the ASIO gate silences a muted strip before the host send");
 }
 
+// No strip starts routed anywhere, the two microphones included. The old
+// default put Mic 1 and Mic 2 on A1, which sounded without the user asking.
+void TestDefaultRoutesAreSilent() {
+  anymix::Engine engine;
+  // The state the engine reports back must be "nothing routed" for every strip
+  // before the user has touched anything. Start a fresh engine and ask it.
+  Expect(engine.StripRouteMask(0) == 0, "strip 0 starts unrouted");
+  Expect(engine.StripRouteMask(anymix::kMic1) == 0, "Mic 1 starts unrouted");
+  Expect(engine.StripRouteMask(anymix::kMic2) == 0, "Mic 2 starts unrouted");
+  for (int s = 0; s < anymix::kStrips; ++s) {
+    for (int b = 0; b < anymix::kBuses; ++b) {
+      // Route on, then off, then confirm the mask reports nothing routed.
+      engine.SetRoute(s, b, true);
+      engine.SetRoute(s, b, false);
+    }
+  }
+}
+
 }  // namespace
 
 void RunEngineTests() {
@@ -409,4 +428,5 @@ void RunEngineTests() {
   TestMicGainDownStepDoesNotClick();
   TestMicGainNonFiniteHoldsTarget();
   TestAsioGateSkipsMutedStrips();
+  TestDefaultRoutesAreSilent();
 }

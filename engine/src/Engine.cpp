@@ -1292,7 +1292,8 @@ struct Engine::Impl {
       insertOn[i].store(false);
       gateOn[i].store(false);
       gateDepth[i].store(1.f);
-      route[i].store(i <= kMic1 ? 0x1 : 0);
+      // Default is silence: nothing sounds until the user routes a strip to a bus.
+      route[i].store(0);
       peakL[i].store(0.f);
       peakR[i].store(0.f);
       PublishEq(eq[i], 0.f, 0.f);
@@ -3411,6 +3412,10 @@ void Engine::SetRoute(int strip, int bus, bool on) {
     mask = static_cast<uint16_t>(mask & ~bit);
   }
   impl_->route[strip].store(mask, std::memory_order_relaxed);
+}
+
+uint16_t Engine::StripRouteMask(int strip) const {
+  return impl_->route[strip].load(std::memory_order_relaxed);
 }
 
 float Engine::Peak(int strip) const {
