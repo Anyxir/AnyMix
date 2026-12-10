@@ -2855,9 +2855,13 @@ void WriteDiagLoop() {
         // the open endpoint permanently empty. A dry endpoint is proof the
         // device already consumed what it was given, so the budget is re-armed
         // rather than trusted.
-        if (paceSent >= allowed && !renderStarved) {
-          frames = 0;
+        if (paceSent >= allowed) {
+          // Budget spent. Without a dry endpoint that means hold back; a dry
+          // endpoint is the device reporting it consumed what it was given, so
+          // the budget is re-armed and the whole block goes.
+          frames = renderStarved ? frames : 0;
         } else if (paceSent + static_cast<uint64_t>(frames) > allowed) {
+          // paceSent < allowed here, so the subtraction cannot wrap.
           frames = static_cast<uint32_t>(allowed - paceSent);
         }
       } else {
