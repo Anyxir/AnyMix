@@ -539,7 +539,12 @@ void TestHardware() {
   if (!error.empty()) {
     std::wprintf(L"%s\n", error.c_str());
   }
-  Sleep(1500);
+  // The render path ramps: the pacing budget and the prebuffer need a few
+  // seconds to reach the device rate. Measured on this machine, the share of
+  // device rate written is about 67% at 3 s, 84% at 6 s and 97% at 25 s. At the
+  // previous 1.5 s the recorder could open before a single block of the mic
+  // had been rendered, which produced a 44-byte WAV and a flaky assertion.
+  Sleep(4000);
   const EngineStats stats = engine.Stats();
   std::printf("blocks=%llu captured=%llu rendered=%llu\n",
               static_cast<unsigned long long>(stats.blocks),
