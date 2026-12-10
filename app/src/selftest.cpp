@@ -576,6 +576,7 @@ int wmain(int argc, wchar_t** argv) {
   RunEngineTests();
   RunUiMathTests();
   RunMeterTests();
+  TestFailures() += RunCableWatchdogTests();
   if (argc > 1 && argv[1] != nullptr && wcscmp(argv[1], L"dsp") == 0) {
     std::printf(TestFailures() == 0 ? "ALL PASSED\n" : "FAILURES %d\n", TestFailures());
     return TestFailures() == 0 ? 0 : 1;

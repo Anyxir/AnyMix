@@ -341,9 +341,3 @@ int RunCableWatchdogTests() {
   }
   return g_failures == 0 ? 0 : 1;
 }
-
-// Standalone entry point. This test needs no audio device and no COM, so it can
-// run on its own and be wired into anymix_test later.
-int main() {
-  return RunCableWatchdogTests();
-}

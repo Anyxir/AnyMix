@@ -36,11 +36,6 @@ cl %CFLAGS% /c "%ROOT%engine\src\VstHost.cpp" /Fo:"%ROOT%build\VstHost.obj" || e
 
 cl %CFLAGS% "%ROOT%app\src\selftest.cpp" "%ROOT%app\src\testsupport.cpp" "%ROOT%app\src\test_gain.cpp" "%ROOT%app\src\test_engine.cpp" "%ROOT%app\src\test_uimath.cpp" "%ROOT%app\src\test_meter.cpp" "%ROOT%app\src\test_startup.cpp" "%ROOT%app\src\startup_sync.cpp" "%ROOT%app\src\test_cable_watchdog.cpp" "%ROOT%build\Process.obj" "%ROOT%build\Devices.obj" "%ROOT%build\Engine.obj" "%ROOT%build\VstHost.obj" /Fe:"%ROOT%build\anymix_test.exe" ole32.lib uuid.lib winmm.lib avrt.lib user32.lib
 
-REM The cable watchdog decision needs no audio device and no COM, so it gets its
-REM own entry point as well: it must be runnable on its own.
-cl %CFLAGS% "%ROOT%app\src\test_cable_watchdog.cpp" /Fe:"%ROOT%build\cable_watchdog_test.exe"
-if errorlevel 1 exit /b 1
-
 rc /nologo /fo "%ROOT%build\AnyMix.res" "%ROOT%app\AnyMix.rc" || exit /b 1
 REM wWinMain + /subsystem:windows need the unicode CRT entry point.
 cl %CFLAGS% "%ROOT%app\src\main.cpp" "%ROOT%app\src\startup_sync.cpp" "%ROOT%build\Process.obj" "%ROOT%build\Devices.obj" "%ROOT%build\Engine.obj" "%ROOT%build\VstHost.obj" "%ROOT%build\AnyMix.res" /Fe:"%ROOT%build\AnyMix.next.exe" /link /subsystem:windows /entry:wWinMainCRTStartup ole32.lib uuid.lib winmm.lib mfreadwrite.lib mfplat.lib mfuuid.lib avrt.lib comctl32.lib comdlg32.lib oleaut32.lib shell32.lib user32.lib gdi32.lib gdiplus.lib d2d1.lib dwrite.lib dwmapi.lib advapi32.lib

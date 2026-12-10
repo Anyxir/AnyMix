@@ -7,3 +7,4 @@ void RunGainTests();
 void RunEngineTests();
 void RunUiMathTests();
 void RunMeterTests();
+int RunCableWatchdogTests();
