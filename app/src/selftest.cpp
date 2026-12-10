@@ -483,7 +483,17 @@ void TestGainPositive() {
 }
 
 void TestAsio() {
-  const HMODULE dll = LoadLibraryW(L"build\\AnyMixInsertASIO.dll");
+  // The DLL sits next to the running binary, not relative to the current
+  // directory, or the assertion depends on where the gate was started from.
+  wchar_t self[MAX_PATH] = {};
+  GetModuleFileNameW(nullptr, self, MAX_PATH);
+  wchar_t* slash = wcsrchr(self, L'\\');
+  if (slash != nullptr) {
+    *slash = 0;
+  }
+  wchar_t dllPath[MAX_PATH] = {};
+  wsprintfW(dllPath, L"%s\\AnyMixInsertASIO.dll", self);
+  const HMODULE dll = LoadLibraryW(dllPath);
   Expect(dll != nullptr, "AnyMix Insert ASIO DLL loads");
   if (dll == nullptr) {
     return;
