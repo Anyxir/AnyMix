@@ -3415,6 +3415,9 @@ void Engine::SetRoute(int strip, int bus, bool on) {
 }
 
 uint16_t Engine::StripRouteMask(int strip) const {
+  if (strip < 0 || strip >= kStrips) {
+    return 0;
+  }
   return impl_->route[strip].load(std::memory_order_relaxed);
 }
 

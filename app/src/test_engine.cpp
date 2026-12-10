@@ -410,11 +410,15 @@ void TestDefaultRoutesAreSilent() {
   Expect(engine.StripRouteMask(anymix::kMic1) == 0, "Mic 1 starts unrouted");
   Expect(engine.StripRouteMask(anymix::kMic2) == 0, "Mic 2 starts unrouted");
   for (int s = 0; s < anymix::kStrips; ++s) {
+    Expect(engine.StripRouteMask(s) == 0,
+           "a fresh engine routes no strip anywhere");
     for (int b = 0; b < anymix::kBuses; ++b) {
       // Route on, then off, then confirm the mask reports nothing routed.
       engine.SetRoute(s, b, true);
       engine.SetRoute(s, b, false);
     }
+    Expect(engine.StripRouteMask(s) == 0,
+           "clearing the route leaves the strip mask empty");
   }
 }
 
