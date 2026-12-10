@@ -32,6 +32,8 @@ makes the A lines look inert and puts audio in the speakers permanently.
 3. Routing is per strip, ten buttons, and commands real audio: tick A4 on AUX
    and AUX sounds in the device assigned to A4, and nowhere else.
 4. Nothing sounds, and nothing is captured, unless something is routed.
+5. No strip starts routed anywhere. Silence is the correct default, including
+   for the two microphone strips.
 
 ## Non-goals
 
@@ -92,6 +94,18 @@ Facts, from the code and from measurement on this machine:
   ASIO4ALL is only a link of that bridge, and nothing else here needs it.
 - `Engine.cpp:1295`: `route[i].store(i <= kMic1 ? 0x1 : 0)`, so Mic 1 and Mic 2
   are routed to A1 by default. This is why A1 is live with no user action.
+  **The user has decided this goes away:** no strip starts routed anywhere,
+  Mic 1 and Mic 2 included. They are strips like Game, Chat, Music, Aux and
+  Add; the only difference is that the user picks a physical device for them
+  and they carry extra options.
+- The ASIO page in the navigation controls two unrelated things at once. It
+  shows the state of the **ASIO insert**: `AnyMixInsertASIO.dll`, its
+  registration, and whether a host application loaded it (`AsioHostRunning`,
+  which reads the shared mapping `kAsioMappingName` that this DLL also opens).
+  And on the same page, line 2451, it shows the state of the **ASIO Link
+  bridge**, `g_engine->AsioLinkStatus`, whose "ASIO Link Pro OK" text comes
+  from the bridge this design removes. Those two share a page and nothing
+  else; the insert DLL and the bridge are separate mechanisms.
 
 ## What is left to establish before writing the code (hypothesis)
 
@@ -144,6 +158,19 @@ and removes the noise at its source, and nothing measured uses the bridge.
    user can remove it afterwards.
 4. **The A lines get no new UI.** Selector and routing already exist; adding
    anything would duplicate them.
+5. **The ASIO page leaves the navigation.** Its two halves are the insert DLL
+   state and the bridge state; the bridge is gone, and the user has asked for
+   the page hidden. Removing it from `navOrder` and from the name arrays hides
+   it without deleting the insert mechanism.
+
+## Decisions the user has made
+
+1. **No default routing at all.** Mic 1 and Mic 2 are strips like the others
+   and start silent. The user's words: "oui voila silence le micro est normal
+   quand je clique sur A1 le son que sort le micro sort vers A1 meme chose
+   pour le reste des A et les B".
+2. **Remove the bridge.** "oui supprime le pont".
+3. **Hide the ASIO page.** "masque cet onglet asio aussi".
 
 ## What is left to the builder
 
@@ -153,7 +180,12 @@ and removes the noise at its source, and nothing measured uses the bridge.
   runs on the render thread.
 - Feed each B mix to its endpoint from the existing per-block mix, using the
   existing per-bus route mask, with no per-block allocation or locking.
-- Remove the bridge and the modules that only served it.
+- Remove the bridge and the modules that only served it: `LinkClient`,
+  `link.Push`, `link.Start`, and the status text that only described it.
+- Drop the ASIO page from `navOrder`, `names` and `shortNames` so it cannot be
+  reached. The insert DLL and its shared mapping are left alone; only the page
+  that displayed them goes.
+- Set every strip's initial route mask to zero, Mic 1 and Mic 2 included.
 - Prove: tests still pass; an 87 s run with a tone shows no underruns and a
   worst interval at or below 18.3 ms; B1 selected as a microphone in another
   application receives audio; nothing sounds when nothing is routed.
