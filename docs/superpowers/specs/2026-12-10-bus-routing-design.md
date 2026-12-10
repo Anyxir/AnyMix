@@ -107,61 +107,66 @@ Facts, from the code and from measurement on this machine:
   from the bridge this design removes. Those two share a page and nothing
   else; the insert DLL and the bridge are separate mechanisms.
 
-## What is left to establish before writing the code (hypothesis)
+## What was established after the first draft, and it overturned two assumptions
 
-Hypothesis, not yet measured: the VADPRO driver pairs each render endpoint
-with a capture endpoint. Eleven render endpoints "Speakers 06..16" and eleven
-capture endpoints "Mix 06..16" are visible in the endpoint list, alongside the
-five "AnyMix Game..Add" render endpoints and the five "AnyMix B1..B5" capture
-endpoints: sixteen each way.
+**The render/capture pairing is not the mechanism.** A first probe assumed any
+render endpoint feeds a paired capture endpoint. Its first version read every
+buffer as float 32 regardless of the endpoint's own mix format and so reported
+a peak of zero everywhere; the corrected version asks each endpoint for its
+format, and its control case (`Casque` loopback into `Casque`) reads back a
+peak of 0.99, which validates the read path. With that control, rendering a
+square wave into `Speakers 06`, `AnyMix Aux` and `Speakers 11` carries to
+**no** VADPRO capture endpoint: 385-387 packets each, peak 0.0000 on all of
+them. Packets arrive and are empty.
 
-If that pairing holds, feeding the capture endpoint "AnyMix B1" means opening
-the render endpoint it is paired with and rendering the B1 mix into it. The
-pairing is not assumed; it is to be established with a throwaway probe that
-renders a recognizable signal into each candidate render endpoint in turn and
-reports which capture endpoint receives it. Only after that does the code get
-written. This is the one unknown of the design, and it is cheap to settle.
+**The kernel driver that would have done it is not installed.**
+`\\.\AnyMix` fails with `ERROR_FILE_NOT_FOUND`. So `WriteVirtualOutputs` and
+`ReadVirtualInputs` in Engine.cpp, which send each mix over
+`DeviceIoControl(kIoctlWriteCapture)`, are dead code: `WriteVirtualOutputs` is
+never called anywhere, and the device it targets does not exist.
+
+**What does work, and it is the bridge this design first set out to remove.**
+The ASIO Link Pro driver is the router. A probe that drives its 16 output
+channels with a square wave gets `AnyMix B1` back at peak 0.5078, while
+`AnyMix B3` receives empty packets and the Realtek speakers receive nothing.
+Then, end to end through the real engine: AUX routed to B1, and `AnyMix B1`
+delivers 797 packets at peak 0.9964 while the engine renders 645 600 frames.
+So `link.Push` at Engine.cpp:3140 already feeds B1..B5, and B1 is the driver's
+first output pair.
 
 ## Approaches considered
 
-**A. Route the B mixes into the capture endpoints, and drop the ASIO bridge.**
-Remove the `link.Push` bridge entirely and write each B mix into the render
-endpoint paired with that B capture endpoint. Result: B becomes exactly what
-the spec describes, and the permanent sound in the speakers stops because the
-bridge no longer exists. Trades off: the bridge is gone, so a DAW can no
-longer receive the mix over ASIO. Measured: nothing on this machine uses that
-bridge today.
+**A. Route the B mixes into the capture endpoints by WASAPI rendering, and drop
+the ASIO bridge.** The first hypothesis, written before the pairing was
+measured. It is now disproved, see "The render/capture pairing is not the
+mechanism" below: rendering into a VADPRO render endpoint feeds no capture
+endpoint at all. Rejected, and the bridge must stay.
 
-**B. Keep the bridge, route B to capture as well.** Both paths alive, the
-bridge fed only if something is routed to a B. Trades off: two mechanisms for
-one bus, the permanent-speaker noise returns the moment anything is routed to
-a B, and the user's model gets a second rule to learn. Rejected: it works
-against why the user wants this.
+**B. Keep the ASIO bridge, which is already the mechanism that feeds B.**
+Measured from end to end: with AUX routed to B1, `AnyMix B1` delivered 797
+packets at peak 0.9964, and the engine rendered 645 600 frames. No code is
+needed for B; the wiring exists. Trades off: the bridge must be understood and
+left alone, and its ASIO4ALL backend is what leaks toward the speakers, which
+is a configuration matter, not code.
 
-**C. Re-point the bridge at a silent endpoint and do nothing in code.** Zero
-code. Rejected: it does not give the model, and if an A line ever fails to
-open the user has no sound anywhere.
+**C. Suppress the B buses entirely and ship only A.** Would satisfy the A half
+of the spec but abandon B, which the user wants. Rejected.
 
-**Chosen: A.** It is the only one that produces exactly the described model
-and removes the noise at its source, and nothing measured uses the bridge.
+**Chosen: B.** It is what the measurement supports: B already works, so the work
+is to stop what makes it noise, not to rebuild it.
 
 ## Calls made here (my proposals, not the user's decisions)
 
-1. **Mic 1 and Mic 2 keep their default route to A1.** Otherwise a user who
-   plugs in a microphone hears nothing, which reads as a fault. If the user
-   prefers strict silence until something is routed, that is one line to
-   change later.
-2. **The ASIO bridge is removed, not disabled behind a setting.** A setting
-   that nobody switches would keep a code path that leaks audio.
-3. **ASIO4ALL is not uninstalled by this change.** The code change is
-   reversible; uninstalling system software is not. It becomes unused, and the
-   user can remove it afterwards.
-4. **The A lines get no new UI.** Selector and routing already exist; adding
+1. **The ASIO bridge stays.** The first draft removed it; the measurement above
+   is why that was wrong. It is the only thing that feeds B1..B5.
+2. **ASIO4ALL is not uninstalled by this change.** What leaks toward the
+   speakers is its configuration, one checkbox in its panel, not code.
+3. **The A lines get no new UI.** Selector and routing already exist; adding
    anything would duplicate them.
-5. **The ASIO page leaves the navigation.** Its two halves are the insert DLL
-   state and the bridge state; the bridge is gone, and the user has asked for
-   the page hidden. Removing it from `navOrder` and from the name arrays hides
-   it without deleting the insert mechanism.
+4. **The ASIO page leaves the navigation.** Its two halves are the insert DLL
+   state and the bridge state; the bridge stays but the user has asked for the
+   page hidden. Removing it from `navOrder` and from the name arrays hides it
+   without deleting the insert mechanism.
 
 ## Decisions the user has made
 
@@ -169,23 +174,16 @@ and removes the noise at its source, and nothing measured uses the bridge.
    and start silent. The user's words: "oui voila silence le micro est normal
    quand je clique sur A1 le son que sort le micro sort vers A1 meme chose
    pour le reste des A et les B".
-2. **Remove the bridge.** "oui supprime le pont".
-3. **Hide the ASIO page.** "masque cet onglet asio aussi".
+2. **Hide the ASIO page.** "masque cet onglet asio aussi".
 
 ## What is left to the builder
 
-- Settle the render/capture pairing with a throwaway probe, then delete it.
-- Open the five paired render endpoints once, off the audio thread (the same
-  worker that now opens the A lines), and adopt them, so no Initialize ever
-  runs on the render thread.
-- Feed each B mix to its endpoint from the existing per-block mix, using the
-  existing per-bus route mask, with no per-block allocation or locking.
-- Remove the bridge and the modules that only served it: `LinkClient`,
-  `link.Push`, `link.Start`, and the status text that only described it.
+- Set every strip's initial route mask to zero, Mic 1 and Mic 2 included.
 - Drop the ASIO page from `navOrder`, `names` and `shortNames` so it cannot be
   reached. The insert DLL and its shared mapping are left alone; only the page
   that displayed them goes.
-- Set every strip's initial route mask to zero, Mic 1 and Mic 2 included.
+- Leave `LinkClient`, `link.Push` and `link.Start` untouched: they are what
+  feeds B1..B5, now measured.
 - Prove: tests still pass; an 87 s run with a tone shows no underruns and a
-  worst interval at or below 18.3 ms; B1 selected as a microphone in another
-  application receives audio; nothing sounds when nothing is routed.
+  worst interval at or below 18.3 ms; with AUX routed to B1, `AnyMix B1`
+  delivers audio; with nothing routed, nothing sounds on any A line or B line.
