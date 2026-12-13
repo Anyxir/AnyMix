@@ -204,6 +204,12 @@ float g_busMeterL[anymix::kBuses]{};
 float g_busMeterR[anymix::kBuses]{};
 float g_navMix[kPageCount]{};
 float g_pageAlpha = 1.f;
+// Left navigation bar. g_railCollapsed is the state the logo click sets,
+// g_railMix is what the window currently draws: 1 = full bar, 0 = bar gone and
+// only the square logo left. TickMeters walks g_railMix toward the state, so the
+// collapse and the restore are one animation in both directions.
+bool g_railCollapsed = false;
+float g_railMix = 1.f;
 std::vector<anymix::DeviceInfo> g_renders;
 std::vector<anymix::DeviceInfo> g_captures;
 int g_micSel[anymix::kMicStrips]{1, 0};
@@ -3289,11 +3295,22 @@ void Paint(HWND window) {
   g.FillRectangle(&bg, 0, 0, w, h);
 
   const bool wide = w >= 1180;
-  const int side = wide ? 196 : 68;
+  // The bar keeps its content laid out at full width and is drawn clipped to
+  // `side`, so the collapse is a wipe rather than a reflow: nothing inside the
+  // bar moves while it closes. `side` is also where the page content starts, so
+  // the mixer grows into the space the bar gives up.
+  const int fullSide = wide ? 196 : 68;
+  const int side = static_cast<int>(fullSide * g_railMix);
   const int topH = 48;
   FillRR(g, R(0, 0, side, h), 0, pal.bar);
-  RECT logoBox = wide ? R(8, 8, side - 16, 108) : R(6, 8, side - 12, side - 12);
+  RECT logoBox = wide ? R(8, 8, fullSide - 16, 108) : R(6, 8, fullSide - 12, fullSide - 12);
+  if (side > 0) {
+    g.rt->PushAxisAlignedClip(D2D1::RectF(0.f, 0.f, static_cast<float>(side), static_cast<float>(h)),
+                              D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+  }
   DrawLogo(g, wide ? g_logoLong : g_logo, logoBox);
+  AddHot(side > fullSide / 2 ? logoBox : R(4, 4, 52, 52), 5020,
+         L"Show or hide the navigation bar.");
   struct NavItem {
     Page page;
     const wchar_t* name;
@@ -3307,7 +3324,7 @@ void Paint(HWND window) {
   const int navCount = static_cast<int>(sizeof(nav) / sizeof(nav[0]));
   for (int i = 0; i < navCount; ++i) {
     const int page = nav[i].page;
-    RECT item = R(10, (wide ? 126 : 80) + i * 36, side - 20, 32);
+    RECT item = R(10, (wide ? 126 : 80) + i * 36, fullSide - 20, 32);
     const bool on = g_page == static_cast<Page>(page);
     const float mix = g_navMix[page];
     if (mix > 0.02f) {
@@ -3321,15 +3338,26 @@ void Paint(HWND window) {
          on ? pal.text : pal.dim, 13, false);
     AddHot(item, NavId(page), nav[i].name);
   }
-  RECT dark = wide ? R(12, h - 92, (side - 28) / 2, 26) : R(8, h - 118, side - 16, 24);
-  RECT light = wide ? R(dark.right + 4, h - 92, (side - 28) / 2, 26) : R(8, h - 90, side - 16, 24);
+  RECT dark = wide ? R(12, h - 92, (fullSide - 28) / 2, 26) : R(8, h - 118, fullSide - 16, 24);
+  RECT light = wide ? R(dark.right + 4, h - 92, (fullSide - 28) / 2, 26) : R(8, h - 90, fullSide - 16, 24);
   DrawButton(g, dark, wide ? L"Dark" : L"Dk", g_dark, pal.accent, pal, g_hover == 5001);
   DrawButton(g, light, wide ? L"Light" : L"Lt", !g_dark, pal.accent, pal, g_hover == 5002);
   AddHot(dark, 5001, L"Dark theme.");
   AddHot(light, 5002, L"Light theme.");
   if (wide) {
-    Text(g, L"Your Audio. Your Control.", R(12, h - 58, side - 24, 16), pal.dim, 10, false);
-    Text(g, L"v1.0.0", R(12, h - 40, side - 24, 16), pal.dim, 10, false);
+    Text(g, L"Your Audio. Your Control.", R(12, h - 58, fullSide - 24, 16), pal.dim, 10, false);
+    Text(g, L"v1.0.0", R(12, h - 40, fullSide - 24, 16), pal.dim, 10, false);
+  }
+  if (side > 0) {
+    g.rt->PopAxisAlignedClip();
+  }
+  // The square logo is all that is left of the bar once it is closed, and it is
+  // the button that opens it again. It scales in over the last third of the
+  // collapse, so it never competes with the long logo for the same pixels.
+  const float iconMix = g_railMix < 0.35f ? (0.35f - g_railMix) / 0.35f : 0.f;
+  if (iconMix > 0.f) {
+    const int size = static_cast<int>(44.f * iconMix);
+    DrawLogo(g, g_logo, R(28 - size / 2, 28 - size / 2, size, size));
   }
 
   FillRR(g, R(side, 0, w - side, topH), 0, pal.bg);
@@ -5981,6 +6009,10 @@ void OnClick(HWND window, int id) {
     g_showAddMini = !g_showAddMini;
     SaveTrackVisibility();
     ResizeMiniWindow();
+  } else if (id == 5020) {
+    // The logo click. The state flips here and the window follows through
+    // g_railMix in TickMeters, so the bar closes and opens the same way.
+    g_railCollapsed = !g_railCollapsed;
   } else if (id >= 2000 && id < 2200) {
     g_pop = id;
     g_popScroll = 0;
@@ -6299,6 +6331,7 @@ void TickMeters() {
     const bool on = g_page == static_cast<Page>(i) || g_hover == NavId(i);
     Approach(g_navMix[i], on ? 1.f : 0.f);
   }
+  Approach(g_railMix, g_railCollapsed ? 0.f : 1.f);
   if (g_pageAlpha < 1.f) {
     g_pageAlpha = std::min(1.f, g_pageAlpha + 0.14f * (g_frameDt / 0.033f));
   }
@@ -6405,7 +6438,9 @@ int StripAt(HWND window, int x, int y) {
   GetClientRect(window, &client);
   const int w = client.right;
   const int h = client.bottom;
-  const int side = w >= 1180 ? 196 : 68;
+  // Same bar width the mixer page paints, so the drop target lands where the
+  // strip is drawn while the bar is mid-collapse.
+  const int side = static_cast<int>((w >= 1180 ? 196 : 68) * g_railMix);
   const int topH = 48;
   const int mixerTop = topH + 8;
   const int mixerBottom = h - 36;
