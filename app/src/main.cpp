@@ -2991,12 +2991,19 @@ void DrawConsoleStrip(Canvas& g, RECT card, int strip, const Palette& pal) {
   const int meterH = std::max(64, static_cast<int>(card.bottom - card.top - 66 - below - appH));
   const int meterGap = 1;
   const int faderW = 28;
+  // One block: the marks column, the two meter bars, the fader. It used to hang
+  // off the left edge and leave the whole right side of the strip empty, so it
+  // is centred on the strip width instead. Only the bars are elastic.
+  const int labelW = 27;
+  const int faderGap = 12;
   int barW = 24;
-  const int left = x + 28;
-  const int rightLimit = x + w - 6;
-  if (left + barW * 2 + meterGap + 12 + faderW > rightLimit) {
-    barW = std::max(8, (rightLimit - left - meterGap - 12 - faderW) / 2);
+  const int usable = std::max(0, w - 6 - labelW);
+  if (barW * 2 + meterGap + faderGap + faderW > usable) {
+    barW = std::max(8, (usable - meterGap - faderGap - faderW) / 2);
   }
+  const int groupW = labelW + barW * 2 + meterGap + faderGap + faderW;
+  const int groupX = x + std::max(0, (w - groupW) / 2);
+  const int left = groupX + labelW;
   RECT meterL = R(left, meterTop, barW, meterH);
   RECT meterR = R(meterL.right + meterGap, meterTop, barW, meterH);
   const int marks[7] = {12, 6, 0, -6, -12, -30, -60};
@@ -3010,14 +3017,11 @@ void DrawConsoleStrip(Canvas& g, RECT card, int strip, const Palette& pal) {
     lastMark = y;
     wchar_t label[8];
     wsprintfW(label, L"%s%d", marks[i] > 0 ? L"+" : L"", marks[i]);
-    Text(g, label, R(x + 1, y - 6, 26, 12), pal.dim, 8, true);
+    Text(g, label, R(groupX, y - 6, labelW, 12), pal.dim, 8, true);
   }
   const bool muted = g_strip[strip].mute;
   DrawMeterPair(g, meterL, meterR, DbOf(g_meterL[strip]), DbOf(g_meterR[strip]), pal, muted);
-  int faderX = meterR.right + 12;
-  if (faderX + faderW > rightLimit) {
-    faderX = rightLimit - faderW;
-  }
+  const int faderX = meterR.right + faderGap;
   RECT fader = R(faderX, meterTop, faderW, meterH);
   DrawFader(g, fader, g_strip[strip].gain, pal, g_hover == Sid(strip, kFader) || g_drag == Sid(strip, kFader));
   AddHot(fader, Sid(strip, kFader), L"Fader, -60 to +24 dB. Wheel or arrows change gain. Double-click returns to 0 dB.");
