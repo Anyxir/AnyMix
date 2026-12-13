@@ -353,7 +353,7 @@ const wchar_t* MiniSlotLabel(int slot) {
     case anymix::kAdd:
       return L"ADD";
     case anymix::kMic2:
-      return L"MIC2";
+      return L"MIC 2";
     default:
       return L"MIC";
   }
@@ -6660,14 +6660,28 @@ void PaintMini(HWND window) {
       AddHot(btn, kMiniRouteBase + i * anymix::kBuses + bus, tip);
     }
   }
-  const bool muted = g_strip[anymix::kMic1].mute;
-  RECT mute = R(16, h - 52, w - 32, 36);
-  FillRR(g, mute, 8, muted ? pal.mute : pal.surface);
-  DrawIcon(g, anymix::kMic1, static_cast<float>(mute.left + 28), static_cast<float>(mute.top + 7), 22.f,
-           muted ? Gdiplus::Color(255, 255, 255, 255) : pal.text);
-  Text(g, muted ? L"MIC MUTED" : L"MUTE MIC", R(mute.left + 52, mute.top, mute.right - mute.left - 64, 36),
-       muted ? Gdiplus::Color(255, 255, 255, 255) : pal.text, 13, true);
-  AddHot(mute, 5510, L"Mute the microphone");
+  // One mute button per microphone on the bottom bar. Mic 1 keeps the full
+  // width when it is alone; Mic 2 splits the bar in two, which is why its button
+  // only exists when the Mic 2 track is visible. Ids: 5510 and 5520. 5511 is the
+  // back button.
+  const int muteCount = g_showMic2Mini ? 2 : 1;
+  const int muteGap = 8;
+  const int muteW = muteCount == 2 ? (w - 32 - muteGap) / 2 : w - 32;
+  const int iconPad = muteW < 200 ? 20 : 28;
+  const int textLeft = iconPad + 24;
+  for (int mic = 0; mic < muteCount; ++mic) {
+    const int strip = anymix::kMic1 + mic;
+    const bool micMuted = g_strip[strip].mute;
+    RECT mute = R(16 + mic * (muteW + muteGap), h - 52, muteW, 36);
+    FillRR(g, mute, 8, micMuted ? pal.mute : pal.surface);
+    DrawIcon(g, strip, static_cast<float>(mute.left + iconPad), static_cast<float>(mute.top + 7), 22.f,
+             micMuted ? Gdiplus::Color(255, 255, 255, 255) : pal.text);
+    wchar_t label[24];
+    wsprintfW(label, L"%s MIC %d", micMuted ? L"MUTED" : L"MUTE", mic + 1);
+    Text(g, label, R(mute.left + textLeft, mute.top, mute.right - mute.left - textLeft - 12, 36),
+         micMuted ? Gdiplus::Color(255, 255, 255, 255) : pal.text, 12, true);
+    AddHot(mute, 5510 + mic * 10, mic == 0 ? L"Mute the microphone" : L"Mute microphone 2");
+  }
   const HRESULT drawn = g_miniRt->EndDraw();
   g_brush = saved;
   if (drawn == static_cast<HRESULT>(0x8899000CL)) {
@@ -6801,9 +6815,10 @@ LRESULT CALLBACK MiniProc(HWND window, UINT message, WPARAM wparam, LPARAM lpara
         SetCapture(window);
         GainFromMini(g_miniDrag, x);
         InvalidateRect(window, nullptr, FALSE);
-      } else if (id == 5510) {
-        g_strip[anymix::kMic1].mute = !g_strip[anymix::kMic1].mute;
-        g_engine->SetMute(anymix::kMic1, g_strip[anymix::kMic1].mute);
+      } else if (id == 5510 || id == 5520) {
+        const int strip = anymix::kMic1 + (id == 5520 ? 1 : 0);
+        g_strip[strip].mute = !g_strip[strip].mute;
+        g_engine->SetMute(strip, g_strip[strip].mute);
         InvalidateRect(window, nullptr, FALSE);
       } else if (id == 5511) {
         LeaveMini();
