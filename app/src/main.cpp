@@ -321,10 +321,11 @@ int MixerStripAt(int slot) {
   return kMixerOrder[g_showMic2Mixer || slot == 0 ? slot : slot + 1];
 }
 
-// Mini player slots, in slot order: Game, Chat, Music, Aux, Mic 1, then opt-in
-// Add, then opt-in Mic 2.
+// Mini player slots, in slot order: Game, Chat, Music, Aux, then opt-in Add,
+// then the mics, Mic 1 and opt-in Mic 2. Add sits with the application strips,
+// before the microphones.
 constexpr int kMiniSlotStrips[7] = {anymix::kGame, anymix::kChat, anymix::kMusic, anymix::kAux,
-                                    anymix::kMic1, anymix::kAdd, anymix::kMic2};
+                                    anymix::kAdd, anymix::kMic1, anymix::kMic2};
 
 int MiniSlotCount() { return anymix::ui::MiniTrackCount(g_showMic2Mini, g_showAddMini); }
 int MiniHeight() { return anymix::ui::MiniHeightFor(MiniSlotCount()); }
@@ -335,10 +336,8 @@ int MiniSlotStrip(int slot) {
   if (slot < 0 || slot >= MiniSlotCount()) {
     return -1;
   }
-  if (slot < 5) {
-    return kMiniSlotStrips[slot];
-  }
-  return slot == 5 && g_showAddMini ? anymix::kAdd : anymix::kMic2;
+  // Every slot from the microphones back shifts by one while Add is hidden.
+  return kMiniSlotStrips[g_showAddMini || slot < 4 ? slot : slot + 1];
 }
 
 const wchar_t* MiniSlotLabel(int slot) {
