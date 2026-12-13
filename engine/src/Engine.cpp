@@ -871,13 +871,13 @@ class LinkClient {
         CoCreateInstance(id, nullptr, CLSCTX_INPROC_SERVER, id, reinterpret_cast<void**>(&driver_));
     if (FAILED(hr) || driver_ == nullptr) {
       driver_ = nullptr;
-      Fail(note, L"ASIO Link Pro est introuvable.");
+      Fail(note, L"ASIO Link Pro is not installed.");
       return false;
     }
     if (driver_->lpVtbl->init(driver_, GetDesktopWindow()) == 0) {
       char error[128] = {};
       driver_->lpVtbl->getErrorMessage(driver_, error);
-      Fail(note, L"ASIO Link Pro n'a pas d+®marr+®. Laisse Start ASIO allum+®.");
+      Fail(note, L"ASIO Link Pro did not start. Leave Start ASIO on.");
       driver_->lpVtbl->Release(driver_);
       driver_ = nullptr;
       return false;
@@ -891,7 +891,7 @@ class LinkClient {
     long inputs = 0;
     long outputs = 0;
     if (driver_->lpVtbl->getChannels(driver_, &inputs, &outputs) != 0 || outputs < 10) {
-      Fail(note, L"ASIO Link Pro n'a pas 10 sorties. Laisse le c+óble VB en 16 canaux.");
+      Fail(note, L"ASIO Link Pro is missing 10 outputs. Keep the VB cable at 16 channels.");
       driver_->lpVtbl->Release(driver_);
       driver_ = nullptr;
       return false;
@@ -937,7 +937,7 @@ class LinkClient {
     }
     if (created != 0) {
       wchar_t text[160];
-      wsprintfW(text, L"ASIO Link Pro a refus+® les buffers (%ld).", created);
+      wsprintfW(text, L"ASIO Link Pro refused the buffers (%ld).", created);
       Fail(note, text);
       gLink = nullptr;
       driver_->lpVtbl->Release(driver_);
@@ -956,7 +956,7 @@ class LinkClient {
     }
     readyOk_ = true;
     if (driver_->lpVtbl->start(driver_) != 0) {
-      Fail(note, L"ASIO Link Pro n'a pas accept+® B1 +á B5.");
+      Fail(note, L"ASIO Link Pro did not accept B1 to B5.");
       driver_->lpVtbl->disposeBuffers(driver_);
       driver_->lpVtbl->Release(driver_);
       driver_ = nullptr;
