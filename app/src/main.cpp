@@ -32,6 +32,12 @@
 #pragma comment(lib, "gdiplus.lib")
 
 constexpr DWORD kMainStyle = WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN;
+// The mixer holds a fixed 100 px card per bus and a fixed sidebar, so the window
+// has to stay wide and tall enough for those to stay readable. Without a floor
+// it can be resized down to a few pixels and every page turns to mush. The
+// height keeps the Settings page whole, which is the deepest one.
+constexpr int kMinWindowW = 1100;
+constexpr int kMinWindowH = 710;
 
 void ApplyWindowFrame(HWND window) {
   if (window == nullptr) {
@@ -210,6 +216,10 @@ float g_pageAlpha = 1.f;
 // collapse and the restore are one animation in both directions.
 bool g_railCollapsed = false;
 float g_railMix = 1.f;
+// Set once the UI font file was registered. FontFor() only asks for Outfit when
+// it is true, so a missing file falls back to Segoe UI instead of a silent
+// substitution by DirectWrite.
+bool g_uiFontReady = false;
 std::vector<anymix::DeviceInfo> g_renders;
 std::vector<anymix::DeviceInfo> g_captures;
 int g_micSel[anymix::kMicStrips]{1, 0};
@@ -745,6 +755,16 @@ void Canvas::DrawImage(Gdiplus::Image* image, float x, float y, float w, float h
   rt->DrawBitmap(bmp, D2D1::RectF(x, y, x + w, y + h), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
 }
 
+// Outfit, loaded from the file beside the executable at startup. Body text uses
+// SemiBold and anything the user reads as a heading uses Black, which is what
+// the app asked for as one generic bold before. The variable font carries every
+// weight between, so only these two are needed.
+DWRITE_FONT_WEIGHT UiWeightForSize(float size) {
+  return size >= 15.f ? DWRITE_FONT_WEIGHT_BLACK : DWRITE_FONT_WEIGHT_SEMI_BOLD;
+}
+
+const wchar_t* UiFontFamily() { return g_uiFontReady ? L"Outfit" : L"Segoe UI"; }
+
 IDWriteTextFormat* FontFor(float size, bool center) {
   for (TextFmt& slot : g_fonts) {
     if (slot.fmt != nullptr && slot.center == center && std::fabs(slot.size - size) < 0.1f) {
@@ -762,13 +782,11 @@ IDWriteTextFormat* FontFor(float size, bool center) {
     return nullptr;
   }
   IDWriteTextFormat* fmt = nullptr;
-  if (FAILED(g_write->CreateTextFormat(L"Century Gothic", nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL,
-                                      DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", &fmt))) {
-    fmt = nullptr;
-    if (FAILED(g_write->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL,
-                                        DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", &fmt))) {
-      return nullptr;
-    }
+  // A size already decides its weight, so the (size, center) cache key still
+  // identifies one format and no call site has to carry a weight around.
+  if (FAILED(g_write->CreateTextFormat(UiFontFamily(), nullptr, UiWeightForSize(size), DWRITE_FONT_STYLE_NORMAL,
+                                       DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", &fmt))) {
+    return nullptr;
   }
   fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
   fmt->SetTextAlignment(center ? DWRITE_TEXT_ALIGNMENT_CENTER : DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -7223,6 +7241,15 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     }
     case WM_ERASEBKGND:
       return 1;
+    case WM_GETMINMAXINFO: {
+      // The floor on resizing. The tracking size is measured on the outer frame
+      // and the window keeps an 8 px resize border on every side, so the client
+      // area still gets kMinWindowW by kMinWindowH.
+      auto* limits = reinterpret_cast<MINMAXINFO*>(lparam);
+      limits->ptMinTrackSize.x = kMinWindowW + 16;
+      limits->ptMinTrackSize.y = kMinWindowH + 16;
+      return 0;
+    }
     case WM_SIZE:
       ApplyWindowFrame(window);
       NoteMainWindow();
@@ -7732,8 +7759,44 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
 
 }  // namespace
 
+// Registers the UI font for this process only. The file lands next to the
+// executable because build.bat copies it out of public/, and the source tree is
+// the fallback. FR_PRIVATE keeps it invisible to every other program, so nothing
+// is installed on the machine and the process exit takes the font with it. It
+// has to run before the first text format is created: DirectWrite builds its
+// system collection at that point, and a font registered afterwards would be
+// missing from it.
+bool RegisterUiFont() {
+  wchar_t folder[MAX_PATH] = {};
+  GetModuleFileNameW(nullptr, folder, MAX_PATH);
+  wchar_t* leaf = wcsrchr(folder, L'\\');
+  if (leaf == nullptr) {
+    return false;
+  }
+  *leaf = 0;
+  const wchar_t kName[] = L"Outfit.ttf";
+  wchar_t beside[MAX_PATH] = {};
+  wchar_t inPublic[MAX_PATH] = {};
+  wsprintfW(beside, L"%s\\%s", folder, kName);
+  wsprintfW(inPublic, L"%s\\..\\public\\%s", folder, kName);
+  const wchar_t* candidates[2] = {beside, inPublic};
+  const wchar_t* found = nullptr;
+  for (const wchar_t* candidate : candidates) {
+    if (GetFileAttributesW(candidate) != INVALID_FILE_ATTRIBUTES) {
+      found = candidate;
+      break;
+    }
+  }
+  if (found == nullptr || AddFontResourceExW(found, FR_PRIVATE, nullptr) == 0) {
+    return false;
+  }
+  SendMessageTimeoutW(HWND_BROADCAST, WM_FONTCHANGE, 0, 0, SMTO_ABORTIFHUNG, 100, nullptr);
+  return true;
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) {
   const bool startupLaunch = commandLine != nullptr && wcsstr(commandLine, L"--startup") != nullptr;
+  g_uiFontReady = RegisterUiFont();
   SetLastError(0);
   HANDLE instanceMutex = CreateMutexW(nullptr, TRUE, L"Local\\AnyMix.SingleInstance");
   if (instanceMutex != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
