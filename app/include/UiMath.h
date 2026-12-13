@@ -70,6 +70,21 @@ inline int MiniTrackTop(int track) { return kMiniStripTop + track * kMiniTrackPi
 inline int MiniMeterTop(int track) { return MiniTrackTop(track) + 22; }
 inline int MiniFaderTop(int track) { return MiniTrackTop(track) + 32; }
 inline int MiniBusRowTop(int track) { return MiniTrackTop(track) + 48; }
+
+// Tracks the mini player draws. Game, Chat, Music, Aux and Mic 1 are always
+// there; Add and Mic 2 are opt-in, Add first. Paint, the fader drag and the hit
+// test all take this count, so they cannot drift apart when a track appears.
+inline int MiniTrackCount(bool showMic2, bool showAdd) {
+  return 5 + (showAdd ? 1 : 0) + (showMic2 ? 1 : 0);
+}
+
+// Space below the last track: the mute button is 36 tall at h - 52 and 16 px of
+// bottom margin is left under it, so five tracks end at 544.
+inline constexpr int kMiniTailH = 62;
+
+// The only height the mini window uses, so the window and the tracks it holds
+// always agree. Grows and shrinks with the visible track count.
+inline int MiniHeightFor(int tracks) { return kMiniStripTop + tracks * kMiniTrackPitch + kMiniTailH; }
 inline int MiniBusButtonW(int width) {
   const int usable = width - kMiniTrackMargin * 2;
   return std::max(8, (usable - kMiniBusGap * (kMiniBuses - 1)) / kMiniBuses);

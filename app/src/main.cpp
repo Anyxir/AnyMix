@@ -122,6 +122,13 @@ bool g_compact = false;
 bool g_anim = true;
 bool g_closeToTray = false;
 bool g_startWithWindows = true;
+// Track visibility, set on the Settings page. Mic 2 stays off the big mixer and
+// the mini player until asked for; Add is only ever an opt-in on the mini player,
+// where it does not exist yet. The routing matrix and the VST page keep their own
+// strip lists and never consult these flags: Mic 2 is already listed there.
+bool g_showMic2Mixer = false;
+bool g_showMic2Mini = false;
+bool g_showAddMini = false;
 bool g_forceQuit = false;
 bool g_trayAdded = false;
 Page g_page = kMixer;
@@ -296,6 +303,62 @@ const wchar_t* StripLabel(int strip) {
   return g_label[strip];
 }
 int NavId(int page) { return 100 + page; }
+
+// Strips the big mixer draws, in slot order. Mic 2 sits next to Mic 1 and is
+// opt-in; the other five are always drawn. The routing matrix and the VST page
+// have their own lists and do not consult these helpers.
+constexpr int kMixerOrder[anymix::kStrips] = {anymix::kMic1, anymix::kMic2, anymix::kGame,
+                                             anymix::kChat, anymix::kMusic, anymix::kAux,
+                                             anymix::kAdd};
+
+int MixerStripCount() { return 6 + (g_showMic2Mixer ? 1 : 0); }
+
+int MixerStripAt(int slot) {
+  if (slot < 0 || slot >= MixerStripCount()) {
+    return -1;
+  }
+  // Every slot past Mic 1 shifts by one while Mic 2 is hidden.
+  return kMixerOrder[g_showMic2Mixer || slot == 0 ? slot : slot + 1];
+}
+
+// Mini player slots, in slot order: Game, Chat, Music, Aux, Mic 1, then opt-in
+// Add, then opt-in Mic 2.
+constexpr int kMiniSlotStrips[7] = {anymix::kGame, anymix::kChat, anymix::kMusic, anymix::kAux,
+                                    anymix::kMic1, anymix::kAdd, anymix::kMic2};
+
+int MiniSlotCount() { return anymix::ui::MiniTrackCount(g_showMic2Mini, g_showAddMini); }
+int MiniHeight() { return anymix::ui::MiniHeightFor(MiniSlotCount()); }
+// Defined further down, next to the mini window geometry it re-applies.
+void ResizeMiniWindow();
+
+int MiniSlotStrip(int slot) {
+  if (slot < 0 || slot >= MiniSlotCount()) {
+    return -1;
+  }
+  if (slot < 5) {
+    return kMiniSlotStrips[slot];
+  }
+  return slot == 5 && g_showAddMini ? anymix::kAdd : anymix::kMic2;
+}
+
+const wchar_t* MiniSlotLabel(int slot) {
+  switch (MiniSlotStrip(slot)) {
+    case anymix::kGame:
+      return L"GAME";
+    case anymix::kChat:
+      return L"CHAT";
+    case anymix::kMusic:
+      return L"MUSIC";
+    case anymix::kAux:
+      return L"AUX";
+    case anymix::kAdd:
+      return L"ADD";
+    case anymix::kMic2:
+      return L"MIC2";
+    default:
+      return L"MIC";
+  }
+}
 
 Palette Colors() {
   Palette p{};
@@ -2493,10 +2556,20 @@ void PaintSettings(Canvas& g, RECT area, const Palette& pal) {
   RECT boot = R(area.left + 16, area.top + 402, 200, 30);
   DrawButton(g, boot, L"Start with Windows", g_startWithWindows, pal.accent, pal, g_hover == 5007);
   AddHot(boot, 5007, L"Opens AnyMix as soon as you sign in, before other audio apps.");
-  Text(g, L"Recording", R(area.left + 16, area.top + 452, 200, 22), pal.text, 15, false);
-  Text(g, L"48 kHz stereo, saved as WAV, MP3, FLAC, AAC, or WMA", R(area.left + 16, area.top + 478, 460, 20),
+  Text(g, L"Tracks", R(area.left + 16, area.top + 452, 200, 22), pal.text, 15, false);
+  RECT mic2Mixer = R(area.left + 16, area.top + 482, 200, 30);
+  RECT mic2Mini = R(area.left + 224, area.top + 482, 200, 30);
+  RECT addMini = R(area.left + 16, area.top + 520, 200, 30);
+  DrawButton(g, mic2Mixer, L"Mic 2 in mixer", g_showMic2Mixer, pal.accent, pal, g_hover == 5008);
+  DrawButton(g, mic2Mini, L"Mic 2 in mini player", g_showMic2Mini, pal.accent, pal, g_hover == 5009);
+  DrawButton(g, addMini, L"Add in mini player", g_showAddMini, pal.accent, pal, g_hover == 5010);
+  AddHot(mic2Mixer, 5008, L"Show the Mic 2 strip on the big mixer. The routing matrix always lists it.");
+  AddHot(mic2Mini, 5009, L"Show the Mic 2 track on the mini player. The window grows by one track.");
+  AddHot(addMini, 5010, L"Show the Add track on the mini player. The window grows by one track.");
+  Text(g, L"Recording", R(area.left + 16, area.top + 570, 200, 22), pal.text, 15, false);
+  Text(g, L"48 kHz stereo, saved as WAV, MP3, FLAC, AAC, or WMA", R(area.left + 16, area.top + 596, 460, 20),
        pal.dim, 13, false);
-  Text(g, g_folder, R(area.left + 16, area.top + 500,
+  Text(g, g_folder, R(area.left + 16, area.top + 618,
                      ClampInt(static_cast<int>(area.right - area.left - 32), 200, 520), 20), pal.text, 12,
        false);
 }
@@ -3323,15 +3396,17 @@ void Paint(HWND window) {
     const int masterW = 100;
     const int gap = 8;
     const int mastersW = anymix::kPhysicalBuses * masterW + (anymix::kPhysicalBuses - 1) * gap;
-    const int shown = 6;
+    const int shown = MixerStripCount();
     const int viewW = std::max(0, w - side - mastersW - 24);
     const int gaps = (shown - 1) * gap;
     const int stripW = viewW > gaps ? (viewW - gaps) / shown : 1;
     g_scroll = 0;
     g_mixWidth = viewW;
-    const int order[6] = {anymix::kMic1, anymix::kGame, anymix::kChat, anymix::kMusic, anymix::kAux, anymix::kAdd};
     for (int slot = 0; slot < shown; ++slot) {
-      const int strip = order[slot];
+      const int strip = MixerStripAt(slot);
+      if (strip < 0) {
+        continue;
+      }
       const int x = side + 8 + slot * (stripW + gap);
       if (x + stripW < side || x > w - mastersW - 16) {
         continue;
@@ -3586,6 +3661,49 @@ void SaveCloseToTray() {
   const DWORD value = g_closeToTray ? 1u : 0u;
   RegSetValueExW(key, L"CloseToTray", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value));
   RegCloseKey(key);
+}
+
+// The three track visibility flags. They live in their own DWORD values instead
+// of MixerBlob because LoadState checks the saved blob's size to the byte: any
+// field added to that struct makes every existing configuration unreadable.
+// The root key, not a mode key: which tracks a window draws is not a mix
+// memory. Written on every toggle, so a change survives a crash.
+const wchar_t kTrackVisibilityNames[3][18] = {L"ShowMic2Mixer", L"ShowMic2Mini", L"ShowAddMini"};
+
+void SaveTrackVisibility() {
+  HKEY key = nullptr;
+  if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\AnyMix", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
+                      nullptr) != ERROR_SUCCESS) {
+    return;
+  }
+  const DWORD values[3] = {g_showMic2Mixer ? 1u : 0u, g_showMic2Mini ? 1u : 0u, g_showAddMini ? 1u : 0u};
+  for (int i = 0; i < 3; ++i) {
+    RegSetValueExW(key, kTrackVisibilityNames[i], 0, REG_DWORD, reinterpret_cast<const BYTE*>(&values[i]),
+                   sizeof(values[i]));
+  }
+  RegCloseKey(key);
+}
+
+void LoadTrackVisibility() {
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\AnyMix", 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
+    return;
+  }
+  DWORD values[3] = {0u, 0u, 0u};
+  for (int i = 0; i < 3; ++i) {
+    DWORD value = 0;
+    DWORD size = sizeof(value);
+    DWORD type = 0;
+    if (RegQueryValueExW(key, kTrackVisibilityNames[i], nullptr, &type, reinterpret_cast<BYTE*>(&value), &size) ==
+            ERROR_SUCCESS &&
+        type == REG_DWORD) {
+      values[i] = value;
+    }
+  }
+  RegCloseKey(key);
+  g_showMic2Mixer = values[0] != 0;
+  g_showMic2Mini = values[1] != 0;
+  g_showAddMini = values[2] != 0;
 }
 
 bool RunHidden(const wchar_t* command, DWORD* exitCode) {
@@ -5853,6 +5971,17 @@ void OnClick(HWND window, int id) {
       g_startWithWindows = !g_startWithWindows;
       MessageBoxW(window, L"Windows did not accept the startup entry.", L"AnyMix", MB_OK | MB_ICONWARNING);
     }
+  } else if (id == 5008) {
+    g_showMic2Mixer = !g_showMic2Mixer;
+    SaveTrackVisibility();
+  } else if (id == 5009) {
+    g_showMic2Mini = !g_showMic2Mini;
+    SaveTrackVisibility();
+    ResizeMiniWindow();
+  } else if (id == 5010) {
+    g_showAddMini = !g_showAddMini;
+    SaveTrackVisibility();
+    ResizeMiniWindow();
   } else if (id >= 2000 && id < 2200) {
     g_pop = id;
     g_popScroll = 0;
@@ -6287,15 +6416,15 @@ int StripAt(HWND window, int x, int y) {
   const int masterW = 100;
   const int gap = 8;
   const int mastersW = anymix::kPhysicalBuses * masterW + (anymix::kPhysicalBuses - 1) * gap;
-  const int shown = 6;
+  const int shown = MixerStripCount();
   const int viewW = std::max(0, w - side - mastersW - 24);
   const int gaps = (shown - 1) * gap;
   const int stripW = viewW > gaps ? (viewW - gaps) / shown : 1;
-  const int order[6] = {anymix::kMic1, anymix::kGame, anymix::kChat, anymix::kMusic, anymix::kAux, anymix::kAdd};
   for (int slot = 0; slot < shown; ++slot) {
+    const int strip = MixerStripAt(slot);
     const int left = side + 8 + slot * (stripW + gap);
-    if (x >= left && x < left + stripW && order[slot] < anymix::kVirtualStrips) {
-      return order[slot];
+    if (x >= left && x < left + stripW && strip >= 0 && strip < anymix::kVirtualStrips) {
+      return strip;
     }
   }
   return -1;
@@ -6376,17 +6505,15 @@ void CaptionRects(int width, RECT& miniR, RECT& minR, RECT& maxR, RECT& closeR) 
   miniR = R(width - bw * 4, 0, bw, 48);
 }
 
-const int kMiniOrder[5] = {anymix::kGame, anymix::kChat, anymix::kMusic, anymix::kAux, anymix::kMic1};
 // Hit ids for the route row under each mini track: 5600 + track * 10 + bus.
-// The block 5600..5649 is free: modes use 4181-4184, faders 5500-5504, mute 5510,
-// the back button 5511.
+// The blocks 5600..5609 per track are free: modes use 4181-4184, faders 5500
+// and up, mute 5510, the back button 5511.
 constexpr int kMiniRouteBase = 5600;
-const wchar_t* kMiniLabels[5] = {L"GAME", L"CHAT", L"MUSIC", L"AUX", L"MIC"};
 constexpr int kMiniW = 320;
-// Five 76 px track blocks under a 102 px header, then the mute button and a
-// 16 px bottom margin. The last route row ends at 474, so the mute button
-// starting at 492 never touches it.
-constexpr int kMiniH = 544;
+// Track blocks are 76 px each under a 102 px header, then the mute button and a
+// 16 px bottom margin. The last route row always ends 18 px above the mute
+// button, so the two never touch. The window height follows the visible track
+// count through MiniHeight(): 544 px at five tracks, 620 at six, 696 at seven.
 constexpr int kMiniLogoH = 62;
 constexpr int kMiniModeTop = 70;
 
@@ -6395,7 +6522,7 @@ void MiniSliderRect(int index, int width, RECT& slider) {
 }
 
 void GainFromMini(int index, int x) {
-  if (index < 0 || index >= 5) {
+  if (index < 0 || index >= MiniSlotCount()) {
     return;
   }
   RECT slider{};
@@ -6407,7 +6534,7 @@ void GainFromMini(int index, int x) {
   const int span = std::max(1, static_cast<int>(slider.right - slider.left));
   float t = static_cast<float>(x - slider.left) / static_cast<float>(span);
   t = std::max(0.f, std::min(1.f, t));
-  const int strip = kMiniOrder[index];
+  const int strip = MiniSlotStrip(index);
   g_strip[strip].gain = anymix::kFaderMinDb + t * (anymix::kFaderMaxDb - anymix::kFaderMinDb);
   g_engine->SetGainDb(strip, g_strip[strip].gain);
 }
@@ -6483,14 +6610,17 @@ void PaintMini(HWND window) {
   RECT save = R(modeX, kMiniModeTop, saveW, 28);
   DrawSaveIcon(g, save, g_miniHover == 4184, pal);
   AddHot(save, 4184, g_mode == 1 ? L"Save Valorant" : g_mode == 2 ? L"Save Fortnite" : L"Save Chill");
-  for (int i = 0; i < 5; ++i) {
-    const int strip = kMiniOrder[i];
+  for (int i = 0; i < MiniSlotCount(); ++i) {
+    const int strip = MiniSlotStrip(i);
     const int y = anymix::ui::MiniTrackTop(i);
     DrawIcon(g, strip, 14.f, static_cast<float>(y + 1), 18.f, pal.text);
-    Text(g, kMiniLabels[i], R(38, y, 120, 20), pal.text, 12, false);
-    if (strip == anymix::kMic1) {
-      const bool armed = g_micGate[0].level >= 0.05f;
-      const bool open = armed && g_gateOpen[0];
+    Text(g, MiniSlotLabel(i), R(38, y, 120, 20), pal.text, 12, false);
+    if (strip == anymix::kMic1 || strip == anymix::kMic2) {
+      // Both mic tracks carry the gate LED. A mic without a gate armed shows the
+      // idle colour, which is what Mic 1 did before Mic 2 could appear here.
+      const int mic = strip - anymix::kMic1;
+      const bool armed = g_micGate[mic].level >= 0.05f;
+      const bool open = armed && g_gateOpen[mic];
       Gdiplus::SolidBrush led(armed && open ? pal.ok : (armed ? pal.warn : pal.line));
       g.FillEllipse(&led, static_cast<float>(w - 72), static_cast<float>(y + 4), 8.f, 8.f);
     }
@@ -6583,7 +6713,7 @@ void EnterMini() {
     RECT main{};
     GetWindowRect(g_mainWindow, &main);
     const int mw = kMiniW;
-    const int mh = kMiniH;
+    const int mh = MiniHeight();
     int x = main.right - mw - 16;
     int y = main.top + 48;
     RECT work{};
@@ -6607,13 +6737,25 @@ void EnterMini() {
     }
     ApplyWindowFrame(g_miniWindow);
   } else {
-    SetWindowPos(g_miniWindow, nullptr, 0, 0, kMiniW, kMiniH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(g_miniWindow, nullptr, 0, 0, kMiniW, MiniHeight(), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
   }
   g_miniMode = true;
   ShowWindow(g_miniWindow, SW_SHOW);
   SetWindowPos(g_miniWindow, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
   SetForegroundWindow(g_miniWindow);
   ShowWindow(g_mainWindow, SW_HIDE);
+}
+
+// Re-applies the mini window geometry after a track visibility change. The
+// height follows the visible track count, so a track appearing or disappearing
+// grows or shrinks the window in place, top-left anchored. The mute button is
+// drawn from the client bottom, so it follows without extra work.
+void ResizeMiniWindow() {
+  if (g_miniWindow != nullptr) {
+    SetWindowPos(g_miniWindow, nullptr, 0, 0, kMiniW, MiniHeight(),
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    InvalidateRect(g_miniWindow, nullptr, FALSE);
+  }
 }
 
 LRESULT CALLBACK MiniProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -6655,7 +6797,7 @@ LRESULT CALLBACK MiniProc(HWND window, UINT message, WPARAM wparam, LPARAM lpara
     case WM_LBUTTONDOWN: {
       const int x = GET_X_LPARAM(lparam);
       const int id = HitAt(x, GET_Y_LPARAM(lparam));
-      if (id >= 5500 && id < 5505) {
+      if (id >= 5500 && id < 5500 + MiniSlotCount()) {
         g_miniDrag = id - 5500;
         SetCapture(window);
         GainFromMini(g_miniDrag, x);
@@ -6666,14 +6808,14 @@ LRESULT CALLBACK MiniProc(HWND window, UINT message, WPARAM wparam, LPARAM lpara
         InvalidateRect(window, nullptr, FALSE);
       } else if (id == 5511) {
         LeaveMini();
-      } else if (id >= kMiniRouteBase && id < kMiniRouteBase + 5 * anymix::kBuses) {
+      } else if (id >= kMiniRouteBase && id < kMiniRouteBase + MiniSlotCount() * anymix::kBuses) {
         // Same write path as the big mixer and its 1..5 shortcut: flip the flag,
         // tell the engine, save. Both windows paint from g_strip, so the other
         // window shows the change on its next repaint.
         const int track = (id - kMiniRouteBase) / anymix::kBuses;
         const int bus = (id - kMiniRouteBase) % anymix::kBuses;
-        if (track >= 0 && track < 5) {
-          ToggleRoute(kMiniOrder[track], bus);
+        if (track >= 0 && track < MiniSlotCount()) {
+          ToggleRoute(MiniSlotStrip(track), bus);
           InvalidateRect(window, nullptr, FALSE);
         }
       } else if (id == 4181) {
@@ -6689,8 +6831,8 @@ LRESULT CALLBACK MiniProc(HWND window, UINT message, WPARAM wparam, LPARAM lpara
     }
     case WM_LBUTTONDBLCLK: {
       const int id = HitAt(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
-      if (id >= 5500 && id < 5505) {
-        const int strip = kMiniOrder[id - 5500];
+      if (id >= 5500 && id < 5500 + MiniSlotCount()) {
+        const int strip = MiniSlotStrip(id - 5500);
         g_strip[strip].gain = 0.f;
         g_engine->SetGainDb(strip, 0.f);
         InvalidateRect(window, nullptr, FALSE);
@@ -6708,8 +6850,8 @@ LRESULT CALLBACK MiniProc(HWND window, UINT message, WPARAM wparam, LPARAM lpara
       POINT pt{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
       ScreenToClient(window, &pt);
       const int id = HitAt(pt.x, pt.y);
-      if (id >= 5500 && id < 5505) {
-        const int strip = kMiniOrder[id - 5500];
+      if (id >= 5500 && id < 5500 + MiniSlotCount()) {
+        const int strip = MiniSlotStrip(id - 5500);
         const int delta = GET_WHEEL_DELTA_WPARAM(wparam) / WHEEL_DELTA;
         g_strip[strip].gain = std::max(anymix::kFaderMinDb,
                                        std::min(anymix::kFaderMaxDb, g_strip[strip].gain + static_cast<float>(delta)));
@@ -7437,6 +7579,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) 
   LoadGateDepth();
   LoadRecordFormat();
   LoadCloseToTray();
+  LoadTrackVisibility();
   LoadStartWithWindows();
   LoadState();
   LoadNoiseGate();
@@ -7522,9 +7665,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) 
   StartControlPipe();
   if (g_openMini) {
     EnterMini();
-    RECT mini{g_miniX, g_miniY, g_miniX + kMiniW, g_miniY + kMiniH};
+    RECT mini{g_miniX, g_miniY, g_miniX + kMiniW, g_miniY + MiniHeight()};
     if (g_miniWindow != nullptr && MonitorFromRect(&mini, MONITOR_DEFAULTTONULL) != nullptr) {
-      SetWindowPos(g_miniWindow, HWND_TOPMOST, g_miniX, g_miniY, kMiniW, kMiniH, SWP_SHOWWINDOW);
+      SetWindowPos(g_miniWindow, HWND_TOPMOST, g_miniX, g_miniY, kMiniW, MiniHeight(), SWP_SHOWWINDOW);
     }
   } else {
     ShowWindow(window, static_cast<int>(openShow));

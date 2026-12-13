@@ -83,4 +83,34 @@ void RunUiMathTests() {
          "the route row leaves 8 px before the next track icon");
   Expect(anymix::ui::MiniBusRowTop(4) + anymix::ui::kMiniBusRowH <= 544 - 52,
          "the last route row clears the mute button");
+
+  Expect(anymix::ui::MiniTrackCount(false, false) == 5, "MiniTrackCount is five with both tracks hidden");
+  Expect(anymix::ui::MiniTrackCount(true, false) == 6, "MiniTrackCount adds Mic 2 as a sixth track");
+  Expect(anymix::ui::MiniTrackCount(false, true) == 6, "MiniTrackCount adds Add as a sixth track");
+  Expect(anymix::ui::MiniTrackCount(true, true) == 7, "MiniTrackCount reaches seven with both tracks");
+
+  Expect(anymix::ui::MiniHeightFor(5) == 544, "MiniHeightFor keeps the five-track window at 544");
+  Expect(anymix::ui::MiniHeightFor(6) == 620, "MiniHeightFor grows by one 76 px track to 620");
+  Expect(anymix::ui::MiniHeightFor(7) == 696, "MiniHeightFor grows by two 76 px tracks to 696");
+  int heightBefore = anymix::ui::MiniHeightFor(5);
+  bool grew = true;
+  for (int tracks = 6; tracks <= 7; ++tracks) {
+    if (anymix::ui::MiniHeightFor(tracks) - heightBefore != anymix::ui::kMiniTrackPitch) {
+      grew = false;
+    }
+    heightBefore = anymix::ui::MiniHeightFor(tracks);
+  }
+  Expect(grew, "the window grows exactly one track pitch per added track");
+
+  // The mute button is drawn from the client bottom, so it has to stay clear of
+  // the last route row at every track count, not only the default five.
+  bool muteClear = true;
+  for (int tracks = 5; tracks <= 7; ++tracks) {
+    const int lastRoute = anymix::ui::MiniTrackTop(tracks - 1) + 48 + anymix::ui::kMiniBusRowH;
+    const int muteTop = anymix::ui::MiniHeightFor(tracks) - 52;
+    if (lastRoute > muteTop) {
+      muteClear = false;
+    }
+  }
+  Expect(muteClear, "the last route row clears the mute button at every track count");
 }
