@@ -684,7 +684,7 @@ struct Canvas {
     geo->Release();
   }
 
-  void DrawImage(Gdiplus::Image* image, float x, float y, float w, float h) const;
+  void DrawImage(Gdiplus::Image* image, float x, float y, float w, float h, float opacity = 1.f) const;
   void DrawLabel(const wchar_t* text, RECT r, Gdiplus::Color color, float size, bool center) const;
 };
 
@@ -734,12 +734,12 @@ ID2D1Bitmap* CachedImage(Gdiplus::Image* image) {
   return nullptr;
 }
 
-void Canvas::DrawImage(Gdiplus::Image* image, float x, float y, float w, float h) const {
+void Canvas::DrawImage(Gdiplus::Image* image, float x, float y, float w, float h, float opacity) const {
   ID2D1Bitmap* bmp = CachedImage(image);
   if (bmp == nullptr) {
     return;
   }
-  rt->DrawBitmap(bmp, D2D1::RectF(x, y, x + w, y + h), 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+  rt->DrawBitmap(bmp, D2D1::RectF(x, y, x + w, y + h), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
 }
 
 IDWriteTextFormat* FontFor(float size, bool center) {
@@ -999,8 +999,110 @@ HICON IconFromImage(Gdiplus::Image* image, int size) {
   return result;
 }
 
-void DrawLogo(Canvas& g, Gdiplus::Image* image, RECT box) {
-  if (image == nullptr || image->GetLastStatus() != Gdiplus::Ok || image->GetWidth() == 0) {
+// One glyph per page, drawn inside `box` (a square, 20 to 22 px). The open bar
+// and the icon rail share them, so a page keeps the same mark in both states.
+void DrawNavIcon(Canvas& g, Page page, RECT box, Gdiplus::Color ink) {
+  const float bw = static_cast<float>(box.right - box.left);
+  const float bh = static_cast<float>(box.bottom - box.top);
+  if (bw <= 0.f || bh <= 0.f || ink.GetA() == 0) {
+    return;
+  }
+  auto X = [&](float u) { return static_cast<float>(box.left) + u * bw; };
+  auto Y = [&](float v) { return static_cast<float>(box.top) + v * bh; };
+  Gdiplus::Pen pen(ink, std::max(1.2f, std::min(bw, bh) * 0.09f));
+  pen.SetStartCap(Gdiplus::LineCapRound);
+  pen.SetEndCap(Gdiplus::LineCapRound);
+  pen.SetLineJoin(Gdiplus::LineJoinRound);
+  Gdiplus::SolidBrush brush(ink);
+  switch (page) {
+    case kMixer: {
+      // Three faders with their knobs at three heights.
+      const float knobs[3] = {0.30f, 0.56f, 0.42f};
+      for (int i = 0; i < 3; ++i) {
+        const float x = X(0.20f + static_cast<float>(i) * 0.30f);
+        g.DrawLine(&pen, x, Y(0.14f), x, Y(0.86f));
+        g.FillEllipse(&brush, x - bw * 0.085f, Y(knobs[i]) - bw * 0.085f, bw * 0.17f, bw * 0.17f);
+      }
+      break;
+    }
+    case kRouting: {
+      // Two rows of three cells: the routing matrix.
+      const float cw = bw * 0.19f;
+      const float ch = bh * 0.19f;
+      for (int row = 0; row < 2; ++row) {
+        for (int col = 0; col < 3; ++col) {
+          g.FillRectangle(&brush, X(0.17f + static_cast<float>(col) * 0.33f) - cw * 0.5f,
+                          Y(0.28f + static_cast<float>(row) * 0.44f) - ch * 0.5f, cw, ch);
+        }
+      }
+      break;
+    }
+    case kVst: {
+      // A jack: body plus two prongs.
+      Gdiplus::GraphicsPath body;
+      AddRoundRect(body,
+                   RECT{static_cast<LONG>(X(0.26f)), static_cast<LONG>(Y(0.44f)), static_cast<LONG>(X(0.74f)),
+                        static_cast<LONG>(Y(0.88f))},
+                   3);
+      g.DrawPath(&pen, &body);
+      g.DrawLine(&pen, X(0.40f), Y(0.44f), X(0.40f), Y(0.12f));
+      g.DrawLine(&pen, X(0.60f), Y(0.44f), X(0.60f), Y(0.12f));
+      break;
+    }
+    case kDevices: {
+      // A speaker: box, cone, one wave.
+      g.FillRectangle(&brush, X(0.08f), Y(0.34f), bw * 0.16f, bh * 0.32f);
+      Gdiplus::GraphicsPath cone;
+      cone.AddLine(X(0.24f), Y(0.30f), X(0.50f), Y(0.14f));
+      cone.AddLine(X(0.50f), Y(0.14f), X(0.50f), Y(0.86f));
+      cone.AddLine(X(0.50f), Y(0.86f), X(0.24f), Y(0.70f));
+      cone.CloseFigure();
+      g.FillPath(&brush, &cone);
+      g.DrawArc(&pen, X(0.46f), Y(0.24f), bw * 0.42f, bh * 0.52f, -60.f, 120.f);
+      break;
+    }
+    case kApps: {
+      // Two overlapping windows.
+      Gdiplus::GraphicsPath back;
+      AddRoundRect(back, RECT{static_cast<LONG>(X(0.10f)), static_cast<LONG>(Y(0.16f)), static_cast<LONG>(X(0.66f)),
+                              static_cast<LONG>(Y(0.74f))},
+                   3);
+      g.DrawPath(&pen, &back);
+      Gdiplus::GraphicsPath front;
+      AddRoundRect(front,
+                   RECT{static_cast<LONG>(X(0.34f)), static_cast<LONG>(Y(0.26f)), static_cast<LONG>(X(0.90f)),
+                        static_cast<LONG>(Y(0.84f))},
+                   3);
+      g.FillPath(&brush, &front);
+      break;
+    }
+    case kRecord: {
+      // A record dot inside a ring.
+      Gdiplus::GraphicsPath ring;
+      ring.AddEllipse(X(0.10f), Y(0.10f), bw * 0.80f, bh * 0.80f);
+      g.DrawPath(&pen, &ring);
+      g.FillEllipse(&brush, X(0.34f), Y(0.34f), bw * 0.32f, bh * 0.32f);
+      break;
+    }
+    case kAsio:
+    default: {
+      // A gear: a ring with four teeth. Also the fallback, so the rail never
+      // shows a blank cell.
+      Gdiplus::GraphicsPath ring;
+      ring.AddEllipse(X(0.26f), Y(0.26f), bw * 0.48f, bh * 0.48f);
+      g.DrawPath(&pen, &ring);
+      const float tooth = bw * 0.13f;
+      g.FillRectangle(&brush, X(0.435f) - tooth * 0.5f, Y(0.06f), tooth, bh * 0.18f);
+      g.FillRectangle(&brush, X(0.435f) - tooth * 0.5f, Y(0.76f), tooth, bh * 0.18f);
+      g.FillRectangle(&brush, X(0.06f), Y(0.405f) - tooth * 0.5f, bw * 0.18f, tooth);
+      g.FillRectangle(&brush, X(0.76f), Y(0.405f) - tooth * 0.5f, bw * 0.18f, tooth);
+      break;
+    }
+  }
+}
+
+void DrawLogo(Canvas& g, Gdiplus::Image* image, RECT box, float opacity = 1.f) {
+  if (image == nullptr || image->GetLastStatus() != Gdiplus::Ok || image->GetWidth() == 0 || opacity <= 0.f) {
     return;
   }
   const float bw = static_cast<float>(box.right - box.left);
@@ -1044,7 +1146,7 @@ void DrawLogo(Canvas& g, Gdiplus::Image* image, RECT box) {
     }
   }
   g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-  g.DrawImage(drawn, x, y, dw, dh);
+  g.DrawImage(drawn, x, y, dw, dh, opacity);
   g.SetInterpolationMode(Gdiplus::InterpolationModeDefault);
 }
 
@@ -3298,19 +3400,22 @@ void Paint(HWND window) {
   // The bar keeps its content laid out at full width and is drawn clipped to
   // `side`, so the collapse is a wipe rather than a reflow: nothing inside the
   // bar moves while it closes. `side` is also where the page content starts, so
-  // the mixer grows into the space the bar gives up.
+  // the mixer grows into the space the bar gives up. Closed, the bar keeps a
+  // rail wide enough for the square logo and the page icons, never nothing.
   const int fullSide = wide ? 196 : 68;
-  const int side = static_cast<int>(fullSide * g_railMix);
+  constexpr int kRailSide = 56;
+  const int side = kRailSide + static_cast<int>((fullSide - kRailSide) * g_railMix);
   const int topH = 48;
   FillRR(g, R(0, 0, side, h), 0, pal.bar);
-  RECT logoBox = wide ? R(8, 8, fullSide - 16, 108) : R(6, 8, fullSide - 12, fullSide - 12);
-  if (side > 0) {
-    g.rt->PushAxisAlignedClip(D2D1::RectF(0.f, 0.f, static_cast<float>(side), static_cast<float>(h)),
-                              D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-  }
-  DrawLogo(g, wide ? g_logoLong : g_logo, logoBox);
-  AddHot(side > fullSide / 2 ? logoBox : R(4, 4, 52, 52), 5020,
-         L"Show or hide the navigation bar.");
+  g.rt->PushAxisAlignedClip(D2D1::RectF(0.f, 0.f, static_cast<float>(side), static_cast<float>(h)),
+                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+  // The open bar and the icon rail cross-fade: one fades out over the first half
+  // of the travel, the other fades in over the second, so neither content pops
+  // into place where the other left off.
+  const float openMix = std::min(1.f, g_railMix * 2.f);
+  const float railMix = std::min(1.f, (1.f - g_railMix) * 2.f);
+  const int openA = static_cast<int>(255.f * openMix);
+  const int railA = static_cast<int>(255.f * railMix);
   struct NavItem {
     Page page;
     const wchar_t* name;
@@ -3322,43 +3427,71 @@ void Paint(HWND window) {
       {kSettings, L"Settings", L"Set"},
   };
   const int navCount = static_cast<int>(sizeof(nav) / sizeof(nav[0]));
+  // The logo is the bar's own toggle. The long mark while open, the square mark
+  // on the rail; the hot zone follows whichever one is legible right now.
+  const RECT logoBox = wide ? R(8, 8, fullSide - 16, 108) : R(6, 8, fullSide - 12, fullSide - 12);
+  const RECT railLogoBox = R((kRailSide - 40) / 2, 6, 40, 40);
+  DrawLogo(g, wide ? g_logoLong : g_logo, logoBox, openMix);
+  DrawLogo(g, g_logo, railLogoBox, railMix);
+  AddHot(openMix >= railMix ? logoBox : railLogoBox, 5020, L"Show or hide the navigation bar.");
   for (int i = 0; i < navCount; ++i) {
     const int page = nav[i].page;
-    RECT item = R(10, (wide ? 126 : 80) + i * 36, fullSide - 20, 32);
     const bool on = g_page == static_cast<Page>(page);
     const float mix = g_navMix[page];
-    if (mix > 0.02f) {
-      FillRR(g, item, 8, Fade(on ? pal.accent : pal.surface, static_cast<int>(18 + mix * (on ? 36.f : 28.f))));
+    if (openA > 0) {
+      RECT item = R(10, (wide ? 126 : 80) + i * 36, fullSide - 20, 32);
+      if (mix > 0.02f) {
+        FillRR(g, item, 8,
+               Fade(on ? pal.accent : pal.surface,
+                    static_cast<int>((18 + mix * (on ? 36.f : 28.f)) * openMix)));
+      }
+      if (on) {
+        Gdiplus::SolidBrush markBrush(Fade(pal.accent, openA));
+        g.FillRectangle(&markBrush, item.left, item.top + 6, 3, item.bottom - item.top - 12);
+      }
+      const Gdiplus::Color ink = Fade(on ? pal.text : pal.dim, openA);
+      DrawNavIcon(g, static_cast<Page>(page), R(item.left + 10, item.top + 6, 20, 20), ink);
+      Text(g, wide ? nav[i].name : nav[i].shortName, R(item.left + 38, item.top, item.right - item.left - 44, 32),
+           ink, 13, false);
+      if (openMix > 0.5f) {
+        AddHot(item, NavId(page), nav[i].name);
+      }
     }
-    if (on) {
-      Gdiplus::SolidBrush markBrush(pal.accent);
-      g.FillRectangle(&markBrush, item.left, item.top + 6, 3, item.bottom - item.top - 12);
+    if (railA > 0) {
+      // Rail pitch leaves 36 px per icon under the square logo: seven pages end
+      // well above the bottom on any window height the mixer opens at.
+      constexpr int kRailTop = 66;
+      constexpr int kRailPitch = 40;
+      RECT item = R(4, kRailTop + i * kRailPitch, kRailSide - 8, kRailPitch - 4);
+      if (on) {
+        FillRR(g, item, 8, Fade(pal.accent, static_cast<int>(54 * railMix)));
+        Gdiplus::SolidBrush markBrush(Fade(pal.accent, railA));
+        g.FillRectangle(&markBrush, item.left, item.top + 6, 3, item.bottom - item.top - 12);
+      }
+      DrawNavIcon(g, static_cast<Page>(page), R((kRailSide - 22) / 2, item.top + 5, 22, 22),
+                  Fade(on ? pal.text : pal.dim, railA));
+      if (railMix > 0.5f) {
+        AddHot(item, NavId(page), nav[i].name);
+      }
     }
-    Text(g, wide ? nav[i].name : nav[i].shortName, R(item.left + 12, item.top, item.right - item.left - 16, 32),
-         on ? pal.text : pal.dim, 13, false);
-    AddHot(item, NavId(page), nav[i].name);
   }
-  RECT dark = wide ? R(12, h - 92, (fullSide - 28) / 2, 26) : R(8, h - 118, fullSide - 16, 24);
-  RECT light = wide ? R(dark.right + 4, h - 92, (fullSide - 28) / 2, 26) : R(8, h - 90, fullSide - 16, 24);
-  DrawButton(g, dark, wide ? L"Dark" : L"Dk", g_dark, pal.accent, pal, g_hover == 5001);
-  DrawButton(g, light, wide ? L"Light" : L"Lt", !g_dark, pal.accent, pal, g_hover == 5002);
-  AddHot(dark, 5001, L"Dark theme.");
-  AddHot(light, 5002, L"Light theme.");
-  if (wide) {
-    Text(g, L"Your Audio. Your Control.", R(12, h - 58, fullSide - 24, 16), pal.dim, 10, false);
-    Text(g, L"v1.0.0", R(12, h - 40, fullSide - 24, 16), pal.dim, 10, false);
+  if (openA > 0) {
+    // The theme buttons and the tagline only belong to the open bar. They are
+    // also on the Settings page, so nothing is lost when the bar closes.
+    RECT dark = wide ? R(12, h - 92, (fullSide - 28) / 2, 26) : R(8, h - 118, fullSide - 16, 24);
+    RECT light = wide ? R(dark.right + 4, h - 92, (fullSide - 28) / 2, 26) : R(8, h - 90, fullSide - 16, 24);
+    const Gdiplus::Color onColor = Fade(pal.accent, openA);
+    DrawButton(g, dark, wide ? L"Dark" : L"Dk", g_dark, onColor, pal, g_hover == 5001);
+    DrawButton(g, light, wide ? L"Light" : L"Lt", !g_dark, onColor, pal, g_hover == 5002);
+    AddHot(dark, 5001, L"Dark theme.");
+    AddHot(light, 5002, L"Light theme.");
+    if (wide) {
+      const Gdiplus::Color dim = Fade(pal.dim, openA);
+      Text(g, L"Your Audio. Your Control.", R(12, h - 58, fullSide - 24, 16), dim, 10, false);
+      Text(g, L"v1.0.0", R(12, h - 40, fullSide - 24, 16), dim, 10, false);
+    }
   }
-  if (side > 0) {
-    g.rt->PopAxisAlignedClip();
-  }
-  // The square logo is all that is left of the bar once it is closed, and it is
-  // the button that opens it again. It scales in over the last third of the
-  // collapse, so it never competes with the long logo for the same pixels.
-  const float iconMix = g_railMix < 0.35f ? (0.35f - g_railMix) / 0.35f : 0.f;
-  if (iconMix > 0.f) {
-    const int size = static_cast<int>(44.f * iconMix);
-    DrawLogo(g, g_logo, R(28 - size / 2, 28 - size / 2, size, size));
-  }
+  g.rt->PopAxisAlignedClip();
 
   FillRR(g, R(side, 0, w - side, topH), 0, pal.bg);
   const bool online = g_engineOn && g_engine->Running();
