@@ -309,6 +309,9 @@ const wchar_t* StripLabel(int strip) {
   return g_label[strip];
 }
 int NavId(int page) { return 100 + page; }
+// The logo click: shows or hides the left navigation bar. The square logo lives
+// entirely inside the 48 px drag band, so the hit test has to let it through.
+constexpr int kLogoHotId = 5020;
 
 // Strips the big mixer draws, in slot order. Mic 2 sits next to Mic 1 and is
 // opt-in; the other five are always drawn. The routing matrix and the VST page
@@ -3433,7 +3436,7 @@ void Paint(HWND window) {
   const RECT railLogoBox = R((kRailSide - 40) / 2, 6, 40, 40);
   DrawLogo(g, wide ? g_logoLong : g_logo, logoBox, openMix);
   DrawLogo(g, g_logo, railLogoBox, railMix);
-  AddHot(openMix >= railMix ? logoBox : railLogoBox, 5020, L"Show or hide the navigation bar.");
+  AddHot(openMix >= railMix ? logoBox : railLogoBox, kLogoHotId, L"Show or hide the navigation bar.");
   for (int i = 0; i < navCount; ++i) {
     const int page = nav[i].page;
     const bool on = g_page == static_cast<Page>(page);
@@ -6142,7 +6145,7 @@ void OnClick(HWND window, int id) {
     g_showAddMini = !g_showAddMini;
     SaveTrackVisibility();
     ResizeMiniWindow();
-  } else if (id == 5020) {
+  } else if (id == kLogoHotId) {
     // The logo click. The state flips here and the window follows through
     // g_railMix in TickMeters, so the bar closes and opens the same way.
     g_railCollapsed = !g_railCollapsed;
@@ -7177,7 +7180,12 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
       }
       if (hit == HTCLIENT && pt.y >= 0 && pt.y < 48 && pt.x >= 0 && pt.x < width) {
         const int headerId = HitAt(pt.x, pt.y);
-        const bool modeButton = headerId >= 4181 && headerId <= 4184;
+        // Controls that live inside this 48 px drag band must be clickable
+        // rather than drag the window: the logo, which sits in the band whole
+        // when the bar is closed, and the mini player's mode buttons. Bare
+        // pixels still drag.
+        const bool clickableHeader =
+            headerId == kLogoHotId || (headerId >= 4181 && headerId <= 4184);
         if (PtInRect(&miniR, pt)) {
           hot = 4;
         } else if (PtInRect(&minR, pt)) {
@@ -7186,7 +7194,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
           hot = 2;
         } else if (PtInRect(&closeR, pt)) {
           hot = 3;
-        } else if (!modeButton) {
+        } else if (!clickableHeader) {
           hit = HTCAPTION;
         }
       }
