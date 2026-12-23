@@ -127,6 +127,13 @@ bool g_dark = true;
 bool g_compact = false;
 bool g_anim = true;
 bool g_closeToTray = false;
+// Make AnyMix Aux the Windows default output. At boot the ASIOVADPRO endpoints
+// appear late and Windows (or the ASIO Link Pro driver) hands the default to
+// another one, usually AnyMix Game. AnyMix re-asserts Aux for a while after it
+// starts, then leaves the choice to the user.
+bool g_auxDefault = true;
+ULONGLONG g_auxDefaultUntil = 0;
+constexpr ULONGLONG kAuxDefaultWindowMs = 120000;
 bool g_startWithWindows = true;
 // Track visibility, set on the Settings page. Mic 2 stays off the big mixer and
 // the mini player until asked for; Add is only ever an opt-in on the mini player,
@@ -2684,6 +2691,10 @@ void PaintSettings(Canvas& g, RECT area, const Palette& pal) {
   RECT boot = R(area.left + 16, area.top + 402, 200, 30);
   DrawButton(g, boot, L"Start with Windows", g_startWithWindows, pal.accent, pal, g_hover == 5007);
   AddHot(boot, 5007, L"Opens AnyMix as soon as you sign in, before other audio apps.");
+  RECT auxDefault = R(area.left + 224, area.top + 402, 200, 30);
+  DrawButton(g, auxDefault, L"Aux as default output", g_auxDefault, pal.accent, pal, g_hover == 5011);
+  AddHot(auxDefault, 5011,
+         L"When AnyMix starts, it makes AnyMix Aux the Windows default output, and keeps it there for two minutes.");
   Text(g, L"Tracks", R(area.left + 16, area.top + 452, 200, 22), pal.text, 15, false);
   RECT mic2Mixer = R(area.left + 16, area.top + 482, 200, 30);
   RECT mic2Mini = R(area.left + 224, area.top + 482, 200, 30);
@@ -4071,6 +4082,49 @@ void LoadStartWithWindows() {
   if (status == ERROR_SUCCESS && type == REG_DWORD) {
     g_startWithWindows = value != 0;
   }
+}
+
+void SaveAuxDefault() {
+  HKEY key = nullptr;
+  if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\AnyMix", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
+                      nullptr) != ERROR_SUCCESS) {
+    return;
+  }
+  const DWORD value = g_auxDefault ? 1u : 0u;
+  RegSetValueExW(key, L"AuxDefault", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value));
+  RegCloseKey(key);
+}
+
+void LoadAuxDefault() {
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\AnyMix", 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
+    return;
+  }
+  DWORD value = 0;
+  DWORD size = sizeof(value);
+  DWORD type = 0;
+  const LONG status = RegQueryValueExW(key, L"AuxDefault", nullptr, &type, reinterpret_cast<BYTE*>(&value), &size);
+  RegCloseKey(key);
+  if (status == ERROR_SUCCESS && type == REG_DWORD) {
+    g_auxDefault = value != 0;
+  }
+}
+
+// Called once a second from the device timer while the window is open. Within
+// kAuxDefaultWindowMs of launch (or of turning the setting on) it puts every
+// render role back on AnyMix Aux whenever something else took it. After the
+// window it stops, so a default the user picks by hand later is respected.
+void EnforceAuxDefault() {
+  if (!g_auxDefault || GetTickCount64() > g_auxDefaultUntil) {
+    return;
+  }
+  const wchar_t* aux = VirtualId(anymix::kAux);
+  if (aux == nullptr) {
+    return;
+  }
+  bool changed = false;
+  std::wstring error;
+  anymix::EnsureDefaultRender(aux, changed, error);
 }
 
 void LoadCloseToTray() {
@@ -6156,6 +6210,13 @@ void OnClick(HWND window, int id) {
       g_startWithWindows = !g_startWithWindows;
       MessageBoxW(window, L"Windows did not accept the startup entry.", L"AnyMix", MB_OK | MB_ICONWARNING);
     }
+  } else if (id == 5011) {
+    g_auxDefault = !g_auxDefault;
+    SaveAuxDefault();
+    if (g_auxDefault) {
+      g_auxDefaultUntil = GetTickCount64() + kAuxDefaultWindowMs;
+      EnforceAuxDefault();
+    }
   } else if (id == 5008) {
     g_showMic2Mixer = !g_showMic2Mixer;
     SaveTrackVisibility();
@@ -7631,6 +7692,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         if (g_pop < 2000 || g_pop >= 2200) {
           ReloadDevices(false);
         }
+        EnforceAuxDefault();
         PollPlayback();
         if (g_page == kApps || g_page == kMixer) {
           RefreshSessions();
@@ -7838,6 +7900,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) 
   LoadCloseToTray();
   LoadTrackVisibility();
   LoadStartWithWindows();
+  LoadAuxDefault();
   LoadState();
   LoadNoiseGate();
   LoadVstLocal();
@@ -7845,6 +7908,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) 
     SHGetFolderPathW(nullptr, CSIDL_MYMUSIC, nullptr, 0, g_folder);
   }
   ReloadDevices(true);
+  g_auxDefaultUntil = GetTickCount64() + kAuxDefaultWindowMs;
+  EnforceAuxDefault();
 
   WNDCLASSEXW klass{};
   klass.cbSize = sizeof(klass);

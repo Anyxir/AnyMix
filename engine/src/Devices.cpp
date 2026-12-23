@@ -236,6 +236,103 @@ bool DefaultCaptureId(wchar_t* id, int capacity, wchar_t* name, int nameCapacity
   return DefaultId(eCapture, id, capacity, name, nameCapacity);
 }
 
+// IPolicyConfig (Windows 7 and later). Undocumented; the method order is what
+// matters, the earlier slots are declared only to reach SetDefaultEndpoint.
+// It must NOT sit in an anonymous namespace: with internal linkage and no
+// derived class in this file, g++ -O2 proves "no implementation exists" and
+// turns the virtual call into unreachable code (a jump into garbage).
+struct AnyMixPolicyConfig : IUnknown {
+  virtual HRESULT STDMETHODCALLTYPE GetMixFormat(PCWSTR, WAVEFORMATEX**) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetDeviceFormat(PCWSTR, INT, WAVEFORMATEX**) = 0;
+  virtual HRESULT STDMETHODCALLTYPE ResetDeviceFormat(PCWSTR) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetDeviceFormat(PCWSTR, WAVEFORMATEX*, WAVEFORMATEX*) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetProcessingPeriod(PCWSTR, INT, PINT64, PINT64) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetProcessingPeriod(PCWSTR, PINT64) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetShareMode(PCWSTR, void*) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetShareMode(PCWSTR, void*) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetPropertyValue(PCWSTR, const PROPERTYKEY&, PROPVARIANT*) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetPropertyValue(PCWSTR, const PROPERTYKEY&, PROPVARIANT*) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetDefaultEndpoint(PCWSTR, ERole) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetEndpointVisibility(PCWSTR, INT) = 0;
+};
+
+namespace {
+
+const GUID kPolicyConfigClsid = {0x870af99c, 0x171d, 0x4f9e, {0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9}};
+const GUID kPolicyConfigIid = {0xf8679f50, 0x850a, 0x41cf, {0x9c, 0x72, 0x43, 0x0f, 0x29, 0x02, 0x90, 0xc8}};
+
+bool RoleIs(IMMDeviceEnumerator* enumerator, ERole role, const wchar_t* endpointId) {
+  IMMDevice* device = nullptr;
+  if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, role, &device)) || device == nullptr) {
+    return false;
+  }
+  LPWSTR id = nullptr;
+  bool same = false;
+  if (SUCCEEDED(device->GetId(&id)) && id != nullptr) {
+    same = _wcsicmp(id, endpointId) == 0;
+    CoTaskMemFree(id);
+  }
+  device->Release();
+  return same;
+}
+
+}  // namespace
+
+bool EnsureDefaultRender(const wchar_t* endpointId, bool& changed, std::wstring& error) {
+  changed = false;
+  error.clear();
+  if (endpointId == nullptr || endpointId[0] == 0) {
+    error = L"No endpoint to make the default.";
+    return false;
+  }
+  ComInit com;
+  if (!com.ok_) {
+    error = L"COM did not start.";
+    return false;
+  }
+  IMMDeviceEnumerator* enumerator = nullptr;
+  if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
+                              reinterpret_cast<void**>(&enumerator))) ||
+      enumerator == nullptr) {
+    error = L"The device enumerator is unavailable.";
+    return false;
+  }
+  const ERole roles[3] = {eConsole, eMultimedia, eCommunications};
+  bool pending[3] = {};
+  bool any = false;
+  for (int i = 0; i < 3; ++i) {
+    pending[i] = !RoleIs(enumerator, roles[i], endpointId);
+    any = any || pending[i];
+  }
+  enumerator->Release();
+  if (!any) {
+    return true;
+  }
+  AnyMixPolicyConfig* policy = nullptr;
+  if (FAILED(CoCreateInstance(kPolicyConfigClsid, nullptr, CLSCTX_ALL, kPolicyConfigIid,
+                              reinterpret_cast<void**>(&policy))) ||
+      policy == nullptr) {
+    error = L"Windows refused the default device interface.";
+    return false;
+  }
+  bool ok = true;
+  for (int i = 0; i < 3; ++i) {
+    if (!pending[i]) {
+      continue;
+    }
+    if (SUCCEEDED(policy->SetDefaultEndpoint(endpointId, roles[i]))) {
+      changed = true;
+    } else {
+      ok = false;
+    }
+  }
+  policy->Release();
+  if (!ok) {
+    error = L"Windows did not accept the default device.";
+  }
+  return ok;
+}
+
 int EnumSessions(const wchar_t* endpointId, SessionInfo* out, int capacity, std::wstring& error) {
   error.clear();
   if (endpointId == nullptr || endpointId[0] == 0) {
