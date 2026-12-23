@@ -63,6 +63,8 @@ class Engine {
   const wchar_t* RecordingPath() const;
   void SetMonitorMask(uint32_t mask);
   void SetPlaybackMask(uint32_t mask);
+  // Linear volume of the played file (1 = unchanged), applied before the buses.
+  void SetPlaybackGain(float gain);
   void PushPlayback(const float* interleaved, int frames);
   void ClearPlayback();
   // Frames pushed with PushPlayback that the mixer has not played yet.

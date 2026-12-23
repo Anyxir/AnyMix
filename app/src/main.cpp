@@ -217,6 +217,14 @@ float g_busMeterL[anymix::kBuses]{};
 // Level of the file being played (Recorder LEVEL), smoothed like the bus meters.
 float g_playMeterL = 0.f;
 float g_playMeterR = 0.f;
+// Play out volume of the Recorder, in dB. At kPlayVolMinDb the file is muted.
+constexpr float kPlayVolMinDb = -40.f;
+constexpr float kPlayVolMaxDb = 6.f;
+float g_playVolDb = 0.f;
+
+float PlayVolGain() {
+  return g_playVolDb <= kPlayVolMinDb ? 0.f : std::pow(10.f, g_playVolDb / 20.f);
+}
 float g_busMeterR[anymix::kBuses]{};
 float g_navMix[kPageCount]{};
 float g_pageAlpha = 1.f;
@@ -2333,7 +2341,7 @@ void PaintRecord(Canvas& g, RECT area, const Palette& pal) {
 
   // Routing card: the buses the played file goes to.
   const int routeTop = deckTop + deckH + 80;
-  const int routeH = 116;
+  const int routeH = 156;
   RECT routeCard = R(left, routeTop, deckW, routeH);
   FillRR(g, routeCard, 16, pal.strip);
   {
@@ -2360,6 +2368,41 @@ void PaintRecord(Canvas& g, RECT area, const Palette& pal) {
     }
     routeGrid(playX, routeTop + 34, g_playMask, 4300,
               L"Play the file into these buses. Several can be on. With none, nothing is heard.");
+
+    // Play out volume: a horizontal fader under the buses.
+    const int volY = routeTop + 116;
+    Text(g, L"Volume", R(playX, volY, 70, 26), pal.dim, 12, false);
+    const int trackX = playX + 70;
+    const int trackW = gridW - 70 - 76;
+    RECT hit = R(trackX - 8, volY, trackW + 16, 26);
+    const bool hot = g_hover == 4400 || g_drag == 4400;
+    const float t = (std::max(kPlayVolMinDb, std::min(kPlayVolMaxDb, g_playVolDb)) - kPlayVolMinDb) /
+                    (kPlayVolMaxDb - kPlayVolMinDb);
+    const int cy = volY + 13;
+    RECT track = R(trackX, cy - 3, trackW, 6);
+    FillRR(g, track, 3, g_dark ? Gdiplus::Color(255, 8, 18, 32) : pal.bg);
+    const int thumbX = trackX + static_cast<int>(t * static_cast<float>(trackW));
+    if (thumbX > trackX) {
+      FillRR(g, R(trackX, cy - 3, thumbX - trackX, 6), 3, g_playVolDb <= kPlayVolMinDb ? pal.dim : pal.accent);
+    }
+    // Mark for 0 dB.
+    const int zeroX = trackX + static_cast<int>((0.f - kPlayVolMinDb) / (kPlayVolMaxDb - kPlayVolMinDb) *
+                                                static_cast<float>(trackW));
+    Gdiplus::Pen tick(Fade(pal.dim, 200), 1.f);
+    g.DrawLine(&tick, zeroX, cy - 8, zeroX, cy - 5);
+    g.DrawLine(&tick, zeroX, cy + 5, zeroX, cy + 8);
+    const int knob = hot ? 8 : 7;
+    RECT thumb{thumbX - knob, cy - knob, thumbX + knob, cy + knob};
+    FillRR(g, thumb, knob, pal.text);
+    StrokeRR(g, thumb, knob, hot ? pal.accent : pal.line, hot ? 1.6f : 1.f);
+    wchar_t volText[24];
+    if (g_playVolDb <= kPlayVolMinDb) {
+      wcscpy(volText, L"Muted");
+    } else {
+      swprintf(volText, 24, L"%+.1f dB", g_playVolDb);
+    }
+    Text(g, volText, R(trackX + trackW + 14, volY, 62, 26), hot ? pal.text : pal.dim, 12, false);
+    AddHot(hit, 4400, L"Volume of the played file. Drag it; double-click for 0 dB. Far left mutes it.");
   }
 
   // Folder.
@@ -3975,6 +4018,20 @@ void ApplySessionVolume(int x) {
 }
 
 void ApplyDrag(int x, int y) {
+  if (g_drag == 4400) {
+    if (const Hot* hot = HotOf(4400)) {
+      const int left = hot->r.left + 8;
+      const int width = std::max(1, static_cast<int>(hot->r.right - hot->r.left) - 16);
+      const float t = std::max(0.f, std::min(1.f, static_cast<float>(x - left) / static_cast<float>(width)));
+      float db = kPlayVolMinDb + t * (kPlayVolMaxDb - kPlayVolMinDb);
+      if (std::fabs(db) < 0.6f) {
+        db = 0.f;  // snap to unity
+      }
+      g_playVolDb = std::round(db * 2.f) / 2.f;
+      g_engine->SetPlaybackGain(PlayVolGain());
+    }
+    return;
+  }
   if (g_drag >= 9000 && g_drag < 9000 + anymix::kVirtualStrips * 32) {
     ApplySessionVolume(x);
     return;
@@ -4537,6 +4594,8 @@ void SavePlayResume() {
                       nullptr) != ERROR_SUCCESS) {
     return;
   }
+  const DWORD volume = static_cast<DWORD>(std::lround(g_playVolDb * 10.f) + 1000);
+  RegSetValueExW(key, L"PlayVolume", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&volume), sizeof(volume));
   const bool keep = (g_playing || g_paused) && g_playPath[0] != 0;
   if (keep) {
     const ULONGLONG ms = static_cast<ULONGLONG>(std::max<int64_t>(0, g_playing ? CurrentPlayMs() : g_pauseMs));
@@ -4567,6 +4626,18 @@ void LoadPlayResume() {
   const bool haveMs = RegQueryValueExW(key, L"ResumeMs", nullptr, &msType, reinterpret_cast<BYTE*>(&ms), &msSize) ==
                           ERROR_SUCCESS &&
                       msType == REG_QWORD;
+  DWORD volume = 0;
+  DWORD volSize = sizeof(volume);
+  DWORD volType = 0;
+  if (RegQueryValueExW(key, L"PlayVolume", nullptr, &volType, reinterpret_cast<BYTE*>(&volume), &volSize) ==
+          ERROR_SUCCESS &&
+      volType == REG_DWORD) {
+    const float db = (static_cast<float>(volume) - 1000.f) / 10.f;
+    g_playVolDb = std::max(kPlayVolMinDb, std::min(kPlayVolMaxDb, db));
+  }
+  if (g_engine != nullptr) {
+    g_engine->SetPlaybackGain(PlayVolGain());
+  }
   RegCloseKey(key);
   if (havePath && haveMs && path[0] != 0 && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
     wcsncpy(g_playPath, path, MAX_PATH - 1);
@@ -7819,7 +7890,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
       const int id = HitAt(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
       const int strip = id >= 1000 ? (id - 1000) / 40 : -1;
       const int part = id >= 1000 ? (id - 1000) % 40 : 0;
-      if (id >= 9000 && id < 9000 + anymix::kVirtualStrips * 32) {
+      if (id == 4400 || (id >= 9000 && id < 9000 + anymix::kVirtualStrips * 32)) {
         g_drag = id;
         SetCapture(window);
         ApplyDrag(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
@@ -7935,6 +8006,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         return 0;
       }
       if (g_drag != 0) {
+        if (g_drag == 4400) {
+          SavePlayResume();
+        }
         if (g_drag >= 1000 && (g_drag - 1000) % 40 == kGateDepth) {
           SaveGateDepth();
         }
@@ -7965,6 +8039,13 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         g_drag = 0;
       }
       const int id = HitAt(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
+      if (id == 4400) {
+        g_playVolDb = 0.f;
+        g_engine->SetPlaybackGain(1.f);
+        SavePlayResume();
+        InvalidateRect(window, nullptr, FALSE);
+        return 0;
+      }
       if (id >= 7000 && id < 7000 + anymix::kBuses) {
         const int bus = id - 7000;
         g_busDb[bus] = 0.f;

@@ -1231,6 +1231,9 @@ struct Engine::Impl {
   std::atomic<uint32_t> playbackMask{0};
   // Peak of the file being played, per block, measured before the bus mask so
   // the Recorder shows the level even when no bus is chosen.
+  std::atomic<float> playGain{1.f};
+  float playGainApplied = 1.f;  // audio thread only: ramps toward playGain
+  PeakLimit recordLimit;        // audio thread only, reset when a take starts
   std::atomic<float> playPeakL{0.f};
   std::atomic<float> playPeakR{0.f};
   FloatRing playRing;
@@ -1383,6 +1386,20 @@ struct Engine::Impl {
     ReleaseSRWLockExclusive(&playLock);
     if (playSpace != nullptr) {
       SetEvent(playSpace);
+    }
+    {
+      // Play out volume, ramped over the block so moving the fader does not click.
+      const float target = playGain.load(std::memory_order_relaxed);
+      const float start = playGainApplied;
+      if (start != 1.f || target != 1.f) {
+        const float step = frames > 0 ? (target - start) / static_cast<float>(frames) : 0.f;
+        for (int f = 0; f < frames; ++f) {
+          const float gain = start + step * static_cast<float>(f + 1);
+          extra[f * 2] *= gain;
+          extra[f * 2 + 1] *= gain;
+        }
+      }
+      playGainApplied = target;
     }
     {
       float peakL = 0.f;
@@ -1760,8 +1777,14 @@ struct Engine::Impl {
       const uint32_t write = recordWrite.load(std::memory_order_relaxed);
       const uint32_t read = recordRead.load(std::memory_order_acquire);
       if (write - read + samples < kRecCapacity) {
+        // A bus can sit well over 0 dBFS (the faders add up to 24 dB). Clamping
+        // that to 16 bits flattens every peak, which is the crackle heard in a
+        // take; the limiter brings the level down smoothly first.
+        float limited[kBlockFrames * kChannels];
+        std::memcpy(limited, interleaved, sizeof(float) * samples);
+        LimitStereo(limited, frames, recordLimit);
         for (uint32_t i = 0; i < samples; ++i) {
-          const float clamped = std::max(-1.f, std::min(1.f, interleaved[i]));
+          const float clamped = std::max(-1.f, std::min(1.f, limited[i]));
           recordRing[(write + i) & kRecMask] = static_cast<int16_t>(clamped * 32767.f);
         }
         recordWrite.store(write + samples, std::memory_order_release);
@@ -3517,6 +3540,7 @@ bool Engine::StartRecording(int bus, const wchar_t* folder, std::wstring& error)
   }
   impl_->recordWrite.store(0, std::memory_order_relaxed);
   impl_->recordRead.store(0, std::memory_order_relaxed);
+  impl_->recordLimit = PeakLimit{};
   impl_->recordWriterRun.store(true, std::memory_order_release);
   try {
     impl_->recordThread = std::thread([this] { impl_->RecordWriter(); });
@@ -3533,6 +3557,13 @@ bool Engine::StartRecording(int bus, const wchar_t* folder, std::wstring& error)
 
 void Engine::SetMonitorMask(uint32_t mask) {
   impl_->monitorMask.store(mask & ((1u << kBuses) - 1), std::memory_order_relaxed);
+}
+
+void Engine::SetPlaybackGain(float gain) {
+  if (!(gain >= 0.f)) {
+    gain = 0.f;
+  }
+  impl_->playGain.store(std::min(gain, 4.f), std::memory_order_relaxed);
 }
 
 void Engine::SetPlaybackMask(uint32_t mask) {
