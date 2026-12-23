@@ -226,7 +226,24 @@ float PlayVolGain() {
   return g_playVolDb <= kPlayVolMinDb ? 0.f : std::pow(10.f, g_playVolDb / 20.f);
 }
 float g_busMeterR[anymix::kBuses]{};
-float g_navMix[kPageCount]{};
+float g_navMix[kPageCount]{};  // lit: selected or hovered
+float g_navHov[kPageCount]{};  // hovered only
+float g_navPhase[kPageCount]{};  // each icon's clock, runs only while lit
+// The selection pill glides between items on a spring. Position is in item
+// slots (0 = first item), so the open bar and the rail share it.
+float g_navPillPos = -1.f;
+float g_navPillVel = 0.f;
+constexpr Page kNavOrder[] = {kMixer, kRouting, kVst, kDevices, kApps, kRecord, kSettings};
+constexpr int kNavCount = static_cast<int>(sizeof(kNavOrder) / sizeof(kNavOrder[0]));
+
+int NavSlot(Page page) {
+  for (int i = 0; i < kNavCount; ++i) {
+    if (kNavOrder[i] == page) {
+      return i;
+    }
+  }
+  return -1;
+}
 float g_pageAlpha = 1.f;
 // Left navigation bar. g_railCollapsed is the state the logo click sets,
 // g_railMix is what the window currently draws: 1 = full bar, 0 = bar gone and
@@ -1040,101 +1057,171 @@ HICON IconFromImage(Gdiplus::Image* image, int size) {
 
 // One glyph per page, drawn inside `box` (a square, 20 to 22 px). The open bar
 // and the icon rail share them, so a page keeps the same mark in both states.
-void DrawNavIcon(Canvas& g, Page page, RECT box, Gdiplus::Color ink) {
+// Navigation icons. `act` (0..1) is how lit the item is (selected or hovered)
+// and `phase` is that item's own clock: it only runs while the item is lit, so
+// every icon comes to rest in its neutral pose. `accent` colours the lively part.
+void DrawNavIcon(Canvas& g, Page page, RECT box, Gdiplus::Color ink, Gdiplus::Color accent, float act, float phase) {
   const float bw = static_cast<float>(box.right - box.left);
   const float bh = static_cast<float>(box.bottom - box.top);
   if (bw <= 0.f || bh <= 0.f || ink.GetA() == 0) {
     return;
   }
+  const float s = std::min(bw, bh);
   auto X = [&](float u) { return static_cast<float>(box.left) + u * bw; };
   auto Y = [&](float v) { return static_cast<float>(box.top) + v * bh; };
-  Gdiplus::Pen pen(ink, std::max(1.2f, std::min(bw, bh) * 0.09f));
-  pen.SetStartCap(Gdiplus::LineCapRound);
-  pen.SetEndCap(Gdiplus::LineCapRound);
-  pen.SetLineJoin(Gdiplus::LineJoinRound);
+  const float stroke = std::max(1.1f, s * 0.085f);
+  const int alpha = ink.GetA();
+  // Lively parts slide from the ink colour to the accent as the item lights up.
+  const Gdiplus::Color glow(static_cast<BYTE>(alpha),
+                            static_cast<BYTE>(ink.GetR() + (accent.GetR() - ink.GetR()) * act),
+                            static_cast<BYTE>(ink.GetG() + (accent.GetG() - ink.GetG()) * act),
+                            static_cast<BYTE>(ink.GetB() + (accent.GetB() - ink.GetB()) * act));
+  Gdiplus::Pen pen(ink, stroke);
+  Gdiplus::Pen thin(Fade(ink, alpha * 45 / 100), stroke * 0.9f);
   Gdiplus::SolidBrush brush(ink);
+  Gdiplus::SolidBrush glowBrush(glow);
   switch (page) {
     case kMixer: {
-      // Three faders with their knobs at three heights.
-      const float knobs[3] = {0.30f, 0.56f, 0.42f};
+      // Three fader tracks; the caps drift up and down while the item is lit.
+      const float rest[3] = {0.34f, 0.62f, 0.46f};
       for (int i = 0; i < 3; ++i) {
         const float x = X(0.20f + static_cast<float>(i) * 0.30f);
-        g.DrawLine(&pen, x, Y(0.14f), x, Y(0.86f));
-        g.FillEllipse(&brush, x - bw * 0.085f, Y(knobs[i]) - bw * 0.085f, bw * 0.17f, bw * 0.17f);
+        g.DrawLine(&thin, x, Y(0.12f), x, Y(0.88f));
+        const float v = rest[i] + act * 0.13f * std::sin(phase * 2.6f + static_cast<float>(i) * 2.1f);
+        const float capW = bw * 0.24f;
+        const float capH = bh * 0.13f;
+        Gdiplus::GraphicsPath cap;
+        AddRoundRect(cap,
+                     RECT{static_cast<LONG>(x - capW * 0.5f), static_cast<LONG>(Y(v) - capH * 0.5f),
+                          static_cast<LONG>(x + capW * 0.5f), static_cast<LONG>(Y(v) + capH * 0.5f)},
+                     2);
+        g.FillPath(i == 1 ? &glowBrush : &brush, &cap);
       }
       break;
     }
     case kRouting: {
-      // Two rows of three cells: the routing matrix.
-      const float cw = bw * 0.19f;
-      const float ch = bh * 0.19f;
-      for (int row = 0; row < 2; ++row) {
-        for (int col = 0; col < 3; ++col) {
-          g.FillRectangle(&brush, X(0.17f + static_cast<float>(col) * 0.33f) - cw * 0.5f,
-                          Y(0.28f + static_cast<float>(row) * 0.44f) - ch * 0.5f, cw, ch);
+      // Two inputs wired into one output; a pulse runs down each wire.
+      const float ax = 0.18f;
+      const float bx = 0.82f;
+      const float ys[2] = {0.26f, 0.74f};
+      for (int i = 0; i < 2; ++i) {
+        g.DrawBezier(&pen, X(ax), Y(ys[i]), X(0.52f), Y(ys[i]), X(0.48f), Y(0.5f), X(bx), Y(0.5f));
+        g.FillEllipse(&brush, X(ax) - s * 0.11f, Y(ys[i]) - s * 0.11f, s * 0.22f, s * 0.22f);
+        if (act > 0.02f) {
+          float u = std::fmod(phase * 0.9f + static_cast<float>(i) * 0.5f, 1.f);
+          const float m = 1.f - u;
+          const float px = m * m * m * X(ax) + 3 * m * m * u * X(0.52f) + 3 * m * u * u * X(0.48f) + u * u * u * X(bx);
+          const float py = m * m * m * Y(ys[i]) + 3 * m * m * u * Y(ys[i]) + 3 * m * u * u * Y(0.5f) + u * u * u * Y(0.5f);
+          const float fade = std::sin(u * 3.14159265f) * act;
+          Gdiplus::SolidBrush dot(Fade(accent, static_cast<int>(static_cast<float>(alpha) * fade)));
+          g.FillEllipse(&dot, px - s * 0.08f, py - s * 0.08f, s * 0.16f, s * 0.16f);
+        }
+      }
+      g.FillEllipse(&glowBrush, X(bx) - s * 0.13f, Y(0.5f) - s * 0.13f, s * 0.26f, s * 0.26f);
+      break;
+    }
+    case kVst: {
+      // A plug-in module: a panel with two knobs that turn while lit.
+      Gdiplus::GraphicsPath panel;
+      AddRoundRect(panel,
+                   RECT{static_cast<LONG>(X(0.10f)), static_cast<LONG>(Y(0.20f)), static_cast<LONG>(X(0.90f)),
+                        static_cast<LONG>(Y(0.80f))},
+                   static_cast<int>(s * 0.16f));
+      g.DrawPath(&pen, &panel);
+      for (int i = 0; i < 2; ++i) {
+        const float cx = X(0.34f + static_cast<float>(i) * 0.32f);
+        const float cy = Y(0.50f);
+        const float r = s * 0.13f;
+        Gdiplus::GraphicsPath knob;
+        knob.AddEllipse(cx - r, cy - r, r * 2.f, r * 2.f);
+        g.DrawPath(&thin, &knob);
+        const float angle = -2.2f + static_cast<float>(i) * 1.6f +
+                            act * 1.1f * std::sin(phase * 2.f + static_cast<float>(i) * 1.7f);
+        Gdiplus::Pen mark(i == 0 ? glow : ink, stroke);
+        g.DrawLine(&mark, cx, cy, cx + std::cos(angle) * r, cy + std::sin(angle) * r);
+      }
+      break;
+    }
+    case kDevices: {
+      // A speaker; its two waves ripple outward while lit.
+      Gdiplus::GraphicsPath body;
+      body.AddLine(X(0.08f), Y(0.36f), X(0.26f), Y(0.36f));
+      body.AddLine(X(0.26f), Y(0.36f), X(0.50f), Y(0.14f));
+      body.AddLine(X(0.50f), Y(0.14f), X(0.50f), Y(0.86f));
+      body.AddLine(X(0.50f), Y(0.86f), X(0.26f), Y(0.64f));
+      body.AddLine(X(0.26f), Y(0.64f), X(0.08f), Y(0.64f));
+      body.CloseFigure();
+      g.FillPath(&brush, &body);
+      for (int k = 0; k < 2; ++k) {
+        const float ripple = act * (0.5f + 0.5f * std::sin(phase * 4.f - static_cast<float>(k) * 1.4f));
+        const int a = static_cast<int>(static_cast<float>(alpha) * (1.f - act * 0.55f + ripple * 0.55f));
+        Gdiplus::Pen wave(Fade(k == 0 ? glow : ink, a), stroke);
+        const float r = 0.16f + static_cast<float>(k) * 0.18f;
+        g.DrawArc(&wave, X(0.50f - r), Y(0.50f - r * 1.15f), bw * r * 2.f, bh * r * 2.3f, -48.f, 96.f);
+      }
+      break;
+    }
+    case kApps: {
+      // A 2x2 grid of app tiles; one tile lifts and turns accent while lit.
+      const float tile = 0.34f;
+      for (int i = 0; i < 4; ++i) {
+        const float u = 0.12f + static_cast<float>(i % 2) * 0.42f;
+        float v = 0.12f + static_cast<float>(i / 2) * 0.42f;
+        if (i == 1) {
+          v -= act * 0.07f * (0.6f + 0.4f * std::sin(phase * 3.f));
+        }
+        Gdiplus::GraphicsPath t;
+        AddRoundRect(t,
+                     RECT{static_cast<LONG>(X(u)), static_cast<LONG>(Y(v)), static_cast<LONG>(X(u + tile)),
+                          static_cast<LONG>(Y(v + tile))},
+                     static_cast<int>(s * 0.09f));
+        if (i == 1) {
+          g.FillPath(&glowBrush, &t);
+        } else {
+          g.DrawPath(&pen, &t);
         }
       }
       break;
     }
-    case kVst: {
-      // A jack: body plus two prongs.
-      Gdiplus::GraphicsPath body;
-      AddRoundRect(body,
-                   RECT{static_cast<LONG>(X(0.26f)), static_cast<LONG>(Y(0.44f)), static_cast<LONG>(X(0.74f)),
-                        static_cast<LONG>(Y(0.88f))},
-                   3);
-      g.DrawPath(&pen, &body);
-      g.DrawLine(&pen, X(0.40f), Y(0.44f), X(0.40f), Y(0.12f));
-      g.DrawLine(&pen, X(0.60f), Y(0.44f), X(0.60f), Y(0.12f));
-      break;
-    }
-    case kDevices: {
-      // A speaker: box, cone, one wave.
-      g.FillRectangle(&brush, X(0.08f), Y(0.34f), bw * 0.16f, bh * 0.32f);
-      Gdiplus::GraphicsPath cone;
-      cone.AddLine(X(0.24f), Y(0.30f), X(0.50f), Y(0.14f));
-      cone.AddLine(X(0.50f), Y(0.14f), X(0.50f), Y(0.86f));
-      cone.AddLine(X(0.50f), Y(0.86f), X(0.24f), Y(0.70f));
-      cone.CloseFigure();
-      g.FillPath(&brush, &cone);
-      g.DrawArc(&pen, X(0.46f), Y(0.24f), bw * 0.42f, bh * 0.52f, -60.f, 120.f);
-      break;
-    }
-    case kApps: {
-      // Two overlapping windows.
-      Gdiplus::GraphicsPath back;
-      AddRoundRect(back, RECT{static_cast<LONG>(X(0.10f)), static_cast<LONG>(Y(0.16f)), static_cast<LONG>(X(0.66f)),
-                              static_cast<LONG>(Y(0.74f))},
-                   3);
-      g.DrawPath(&pen, &back);
-      Gdiplus::GraphicsPath front;
-      AddRoundRect(front,
-                   RECT{static_cast<LONG>(X(0.34f)), static_cast<LONG>(Y(0.26f)), static_cast<LONG>(X(0.90f)),
-                        static_cast<LONG>(Y(0.84f))},
-                   3);
-      g.FillPath(&brush, &front);
-      break;
-    }
     case kRecord: {
-      // A record dot inside a ring.
+      // A ring around a dot. Red and breathing while a take is running.
+      const bool rec = g_engine != nullptr && g_engine->Recording();
       Gdiplus::GraphicsPath ring;
       ring.AddEllipse(X(0.10f), Y(0.10f), bw * 0.80f, bh * 0.80f);
       g.DrawPath(&pen, &ring);
-      g.FillEllipse(&brush, X(0.34f), Y(0.34f), bw * 0.32f, bh * 0.32f);
+      const float beat = rec ? Pulse(1.2f, 0.f) : act * (0.5f + 0.5f * std::sin(phase * 3.f));
+      const float r = s * (0.17f + 0.05f * beat);
+      Gdiplus::SolidBrush dot(rec ? Gdiplus::Color(static_cast<BYTE>(alpha), 236, 72, 84) : glow);
+      g.FillEllipse(&dot, X(0.5f) - r, Y(0.5f) - r, r * 2.f, r * 2.f);
       break;
     }
     case kAsio:
+    case kSettings:
     default: {
-      // A gear: a ring with four teeth. Also the fallback, so the rail never
-      // shows a blank cell.
-      Gdiplus::GraphicsPath ring;
-      ring.AddEllipse(X(0.26f), Y(0.26f), bw * 0.48f, bh * 0.48f);
-      g.DrawPath(&pen, &ring);
-      const float tooth = bw * 0.13f;
-      g.FillRectangle(&brush, X(0.435f) - tooth * 0.5f, Y(0.06f), tooth, bh * 0.18f);
-      g.FillRectangle(&brush, X(0.435f) - tooth * 0.5f, Y(0.76f), tooth, bh * 0.18f);
-      g.FillRectangle(&brush, X(0.06f), Y(0.405f) - tooth * 0.5f, bw * 0.18f, tooth);
-      g.FillRectangle(&brush, X(0.76f), Y(0.405f) - tooth * 0.5f, bw * 0.18f, tooth);
+      // An eight-tooth gear that turns while lit. Also the fallback, so the
+      // rail never shows a blank cell.
+      const float cx = X(0.5f);
+      const float cy = Y(0.5f);
+      const float outer = s * 0.46f;
+      const float inner = s * 0.34f;
+      const float spin = phase * 1.4f;
+      Gdiplus::GraphicsPath gear;
+      std::vector<Gdiplus::PointF> pts;
+      for (int k = 0; k < 8; ++k) {
+        const float c = spin + static_cast<float>(k) * 0.785398f;
+        const float spans[4] = {-0.30f, -0.17f, 0.17f, 0.30f};
+        const float radii[4] = {inner, outer, outer, inner};
+        for (int j = 0; j < 4; ++j) {
+          pts.push_back(Gdiplus::PointF(cx + std::cos(c + spans[j]) * radii[j], cy + std::sin(c + spans[j]) * radii[j]));
+        }
+      }
+      gear.AddPolygon(pts.data(), static_cast<INT>(pts.size()));
+      g.DrawPath(&pen, &gear);
+      Gdiplus::GraphicsPath hole;
+      const float hr = s * 0.13f;
+      hole.AddEllipse(cx - hr, cy - hr, hr * 2.f, hr * 2.f);
+      Gdiplus::Pen holePen(glow, stroke);
+      g.DrawPath(&holePen, &hole);
       break;
     }
   }
@@ -3776,42 +3863,74 @@ void Paint(HWND window) {
   DrawLogo(g, wide ? g_logoLong : g_logo, logoBox, openMix);
   DrawLogo(g, g_logo, railLogoBox, railMix);
   AddHot(openMix >= railMix ? logoBox : railLogoBox, kLogoHotId, L"Show or hide the navigation bar.");
+  // Rail pitch leaves 36 px per icon under the square logo: seven pages end
+  // well above the bottom on any window height the mixer opens at.
+  constexpr int kRailTop = 66;
+  constexpr int kRailPitch = 40;
+  const int openTop = wide ? 126 : 80;
+  constexpr int kOpenPitch = 36;
+  // The selection pill: one shape that glides to the selected item on a spring
+  // and stretches a little along its travel, instead of a highlight per item.
+  auto drawPill = [&](int x, int top, int width, int height, int pitch, int alpha) {
+    if (g_navPillPos < 0.f || alpha <= 0 || NavSlot(g_page) < 0) {
+      return;
+    }
+    const float stretch = std::min(0.45f, std::fabs(g_navPillVel) * 0.022f) * static_cast<float>(pitch);
+    float y = static_cast<float>(top) + g_navPillPos * static_cast<float>(pitch);
+    if (g_navPillVel > 0.f) {
+      y -= stretch;  // moving down: the tail trails above
+    }
+    RECT pill = R(x, static_cast<int>(y), width, height + static_cast<int>(stretch));
+    FillRR(g, pill, 9, Fade(pal.accent, alpha * 46 / 255));
+    StrokeRR(g, pill, 9, Fade(pal.accent, alpha * 70 / 255), 1.f);
+    RECT mark = R(pill.left + 1, pill.top + 7, 3, pill.bottom - pill.top - 14);
+    FillRR(g, mark, 1, Fade(pal.accent, alpha));
+  };
+  if (openA > 0) {
+    drawPill(10, openTop, fullSide - 20, 32, kOpenPitch, openA);
+  }
+  if (railA > 0) {
+    drawPill(4, kRailTop, kRailSide - 8, kRailPitch - 4, kRailPitch, railA);
+  }
+  auto inkOf = [&](bool on, float hover, int alpha) {
+    if (on) {
+      return Fade(pal.text, alpha);
+    }
+    const auto lerp = [&](BYTE a, BYTE b) { return static_cast<BYTE>(a + (b - a) * hover); };
+    return Gdiplus::Color(static_cast<BYTE>(ClampInt(alpha, 0, 255)), lerp(pal.dim.GetR(), pal.text.GetR()),
+                          lerp(pal.dim.GetG(), pal.text.GetG()), lerp(pal.dim.GetB(), pal.text.GetB()));
+  };
   for (int i = 0; i < navCount; ++i) {
     const int page = nav[i].page;
     const bool on = g_page == static_cast<Page>(page);
-    const float mix = g_navMix[page];
+    const float hover = on ? 0.f : g_navHov[page];
+    const float act = g_navMix[page];
+    const float phase = g_navPhase[page];
     if (openA > 0) {
-      RECT item = R(10, (wide ? 126 : 80) + i * 36, fullSide - 20, 32);
-      if (mix > 0.02f) {
-        FillRR(g, item, 8,
-               Fade(on ? pal.accent : pal.surface,
-                    static_cast<int>((18 + mix * (on ? 36.f : 28.f)) * openMix)));
+      RECT item = R(10, openTop + i * kOpenPitch, fullSide - 20, 32);
+      if (hover > 0.02f) {
+        FillRR(g, item, 9, Fade(pal.surface, static_cast<int>(70.f * hover * openMix)));
       }
-      if (on) {
-        Gdiplus::SolidBrush markBrush(Fade(pal.accent, openA));
-        g.FillRectangle(&markBrush, item.left, item.top + 6, 3, item.bottom - item.top - 12);
-      }
-      const Gdiplus::Color ink = Fade(on ? pal.text : pal.dim, openA);
-      DrawNavIcon(g, static_cast<Page>(page), R(item.left + 10, item.top + 6, 20, 20), ink);
-      Text(g, wide ? nav[i].name : nav[i].shortName, R(item.left + 38, item.top, item.right - item.left - 44, 32),
-           ink, 13, false);
+      // Hovered items lean right; the selected one sits a step in.
+      const int nudge = static_cast<int>(std::lround((on ? 2.f : 0.f) + hover * 3.f));
+      const Gdiplus::Color ink = inkOf(on, hover, openA);
+      DrawNavIcon(g, static_cast<Page>(page), R(item.left + 11 + nudge, item.top + 6, 20, 20), ink, pal.accent, act,
+                  phase);
+      Text(g, wide ? nav[i].name : nav[i].shortName,
+           R(item.left + 40 + nudge, item.top, item.right - item.left - 46 - nudge, 32), ink, 13, false);
       if (openMix > 0.5f) {
         AddHot(item, NavId(page), nav[i].name);
       }
     }
     if (railA > 0) {
-      // Rail pitch leaves 36 px per icon under the square logo: seven pages end
-      // well above the bottom on any window height the mixer opens at.
-      constexpr int kRailTop = 66;
-      constexpr int kRailPitch = 40;
       RECT item = R(4, kRailTop + i * kRailPitch, kRailSide - 8, kRailPitch - 4);
-      if (on) {
-        FillRR(g, item, 8, Fade(pal.accent, static_cast<int>(54 * railMix)));
-        Gdiplus::SolidBrush markBrush(Fade(pal.accent, railA));
-        g.FillRectangle(&markBrush, item.left, item.top + 6, 3, item.bottom - item.top - 12);
+      if (hover > 0.02f) {
+        FillRR(g, item, 9, Fade(pal.surface, static_cast<int>(70.f * hover * railMix)));
       }
-      DrawNavIcon(g, static_cast<Page>(page), R((kRailSide - 22) / 2, item.top + 5, 22, 22),
-                  Fade(on ? pal.text : pal.dim, railA));
+      const int grow = static_cast<int>(std::lround(hover * 2.f));
+      DrawNavIcon(g, static_cast<Page>(page),
+                  R((kRailSide - 22) / 2 - grow / 2, item.top + 7 - grow / 2, 22 + grow, 22 + grow),
+                  inkOf(on, hover, railA), pal.accent, act, phase);
       if (railMix > 0.5f) {
         AddHot(item, NavId(page), nav[i].name);
       }
@@ -7041,8 +7160,36 @@ void TickMeters() {
     FollowPeak(g_playMeterR, g_playing ? right : 0.f);
   }
   for (int i = 0; i < kPageCount; ++i) {
-    const bool on = g_page == static_cast<Page>(i) || g_hover == NavId(i);
+    const bool hovered = g_hover == NavId(i);
+    const bool on = g_page == static_cast<Page>(i) || hovered;
     Approach(g_navMix[i], on ? 1.f : 0.f);
+    Approach(g_navHov[i], hovered ? 1.f : 0.f);
+    if (g_anim && g_navMix[i] > 0.f) {
+      g_navPhase[i] += g_frameDt * g_navMix[i];
+    }
+  }
+  {
+    const int slot = NavSlot(g_page);
+    if (slot >= 0) {
+      const float target = static_cast<float>(slot);
+      if (!g_anim || g_navPillPos < 0.f) {
+        g_navPillPos = target;
+        g_navPillVel = 0.f;
+      } else {
+        // Slightly under-damped spring: a quick glide with a small settle.
+        const int steps = std::max(1, static_cast<int>(std::ceil(g_frameDt / 0.004f)));
+        const float h = g_frameDt / static_cast<float>(steps);
+        for (int k = 0; k < steps; ++k) {
+          const float accel = 260.f * (target - g_navPillPos) - 23.f * g_navPillVel;
+          g_navPillVel += accel * h;
+          g_navPillPos += g_navPillVel * h;
+        }
+        if (std::fabs(target - g_navPillPos) < 0.002f && std::fabs(g_navPillVel) < 0.02f) {
+          g_navPillPos = target;
+          g_navPillVel = 0.f;
+        }
+      }
+    }
   }
   Approach(g_railMix, g_railCollapsed ? 0.f : 1.f);
   if (g_pageAlpha < 1.f) {
