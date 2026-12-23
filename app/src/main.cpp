@@ -4981,8 +4981,10 @@ void UnloadAllVst() {
   if (g_engine == nullptr) {
     return;
   }
+  // Parked, not destroyed: going back to a mode reuses its plug-ins instead of
+  // loading them again, which froze the window for seconds.
   for (int slot = anymix::kVstSlots - 1; slot >= 0; --slot) {
-    g_engine->RemoveVst(slot);
+    g_engine->ParkVst(slot);
   }
 }
 

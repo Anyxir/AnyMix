@@ -78,6 +78,8 @@ class Engine {
 
   int AddVst(int strip, const wchar_t* path, std::wstring& error);
   void RemoveVst(int slot);
+  // Removes it from the rack but keeps it loaded for a quick re-add.
+  void ParkVst(int slot);
   void SetVstBypass(int slot, bool on);
   void SetVstGroup(int slot, int group);
   void SetVstGroupBypass(int group, bool on);

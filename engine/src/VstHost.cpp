@@ -543,6 +543,24 @@ class VstPlugin {
     return true;
   }
 
+  // Flushes the DSP (tails, delay lines) so a plug-in taken back from the
+  // parked list starts clean, as a fresh load would.
+  void Reactivate() {
+    if (component_ != nullptr) {
+      // setProcessing only: a setActive cycle makes some plug-ins (DeepFilter)
+      // rebuild their model, which takes most of a second.
+      if (processor_ != nullptr) {
+        processor_->setProcessing(0);
+        processor_->setProcessing(1);
+      }
+    } else if (effect_ != nullptr && effect_->dispatcher != nullptr) {
+      effect_->dispatcher(effect_, 72, 0, 0, nullptr, 0.f);
+      effect_->dispatcher(effect_, 12, 0, 0, nullptr, 0.f);
+      effect_->dispatcher(effect_, 12, 0, 1, nullptr, 0.f);
+      effect_->dispatcher(effect_, 71, 0, 0, nullptr, 0.f);
+    }
+  }
+
   void Shutdown() {
     alive.store(false, std::memory_order_release);
     CloseEditor();
@@ -757,7 +775,13 @@ class VstPlugin {
     }
     const uint8_t* bytes = data + sizeof(VstEditHead);
     PauseAudio();
-    ReadState(head, bytes);
+    // A plug-in reused across a mode switch often already holds this exact
+    // state. Loading it again would cycle a VST3 off and on for nothing.
+    std::vector<uint8_t> current;
+    const bool same = WriteState(current) && current.size() == size && std::memcmp(current.data(), data, size) == 0;
+    if (!same) {
+      ReadState(head, bytes);
+    }
     alive.store(true, std::memory_order_release);
   }
 
@@ -1181,6 +1205,10 @@ VstRack::~VstRack() {
   for (int i = 0; i < kVstSlots; ++i) {
     Remove(i);
   }
+  for (VstPlugin* plugin : parked_) {
+    delete plugin;
+  }
+  parked_.clear();
 }
 
 int VstRack::Add(int strip, const wchar_t* path, std::wstring& error) {
@@ -1199,10 +1227,22 @@ int VstRack::Add(int strip, const wchar_t* path, std::wstring& error) {
     error = L"The rack is full (8 plug-ins).";
     return -1;
   }
-  auto* plugin = new VstPlugin();
-  if (!plugin->Load(path, error)) {
-    delete plugin;
-    return -1;
+  VstPlugin* plugin = nullptr;
+  for (size_t i = 0; i < parked_.size(); ++i) {
+    if (_wcsicmp(parked_[i]->path, path) == 0) {
+      plugin = parked_[i];
+      parked_.erase(parked_.begin() + static_cast<std::ptrdiff_t>(i));
+      plugin->Reactivate();
+      plugin->alive.store(true, std::memory_order_release);
+      break;
+    }
+  }
+  if (plugin == nullptr) {
+    plugin = new VstPlugin();
+    if (!plugin->Load(path, error)) {
+      delete plugin;
+      return -1;
+    }
   }
   slots_[slot].strip.store(strip, std::memory_order_relaxed);
   slots_[slot].group.store(-1, std::memory_order_relaxed);
@@ -1225,6 +1265,27 @@ void VstRack::Remove(int slot) {
     Sleep(1);
   }
   delete plugin;
+}
+
+void VstRack::Park(int slot) {
+  if (slot < 0 || slot >= kVstSlots) {
+    return;
+  }
+  slots_[slot].group.store(-1, std::memory_order_relaxed);
+  VstPlugin* plugin = slots_[slot].plugin.exchange(nullptr, std::memory_order_acq_rel);
+  if (plugin == nullptr) {
+    return;
+  }
+  plugin->alive.store(false, std::memory_order_release);
+  while (plugin->inUse.load(std::memory_order_acquire) != 0) {
+    Sleep(1);
+  }
+  plugin->CloseEditor();
+  parked_.push_back(plugin);
+  while (parked_.size() > kMaxParked) {
+    delete parked_.front();
+    parked_.erase(parked_.begin());
+  }
 }
 
 void VstRack::SetBypass(int slot, bool on) {

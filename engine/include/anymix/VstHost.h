@@ -35,6 +35,9 @@ class VstRack {
 
   int Add(int strip, const wchar_t* path, std::wstring& error);
   void Remove(int slot);
+  // Takes the plug-in out of the rack but keeps it loaded, so a later Add of
+  // the same file reuses it instead of loading it again (mode switches).
+  void Park(int slot);
   void SetBypass(int slot, bool on);
   void SetGroup(int slot, int group);
   void SetGroupBypass(int group, bool on);
@@ -55,6 +58,8 @@ class VstRack {
   SlotState slots_[kVstSlots];
   std::atomic<bool> localOn_[kStrips];
   std::atomic<bool> groupBypass_[kVstGroups];
+  static constexpr size_t kMaxParked = 16;
+  std::vector<VstPlugin*> parked_;  // UI thread only
 };
 
 }  // namespace anymix

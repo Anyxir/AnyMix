@@ -3649,6 +3649,8 @@ int Engine::AddVst(int strip, const wchar_t* path, std::wstring& error) {
 
 void Engine::RemoveVst(int slot) { impl_->vst.Remove(slot); }
 
+void Engine::ParkVst(int slot) { impl_->vst.Park(slot); }
+
 void Engine::SetVstBypass(int slot, bool on) { impl_->vst.SetBypass(slot, on); }
 
 void Engine::SetVstGroup(int slot, int group) { impl_->vst.SetGroup(slot, group); }
