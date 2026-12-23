@@ -1229,6 +1229,10 @@ struct Engine::Impl {
   std::atomic<int> recordBus{5};
   std::atomic<uint32_t> monitorMask{0};
   std::atomic<uint32_t> playbackMask{0};
+  // Peak of the file being played, per block, measured before the bus mask so
+  // the Recorder shows the level even when no bus is chosen.
+  std::atomic<float> playPeakL{0.f};
+  std::atomic<float> playPeakR{0.f};
   FloatRing playRing;
   SRWLOCK playLock = SRWLOCK_INIT;
   HANDLE playSpace = nullptr;
@@ -1379,6 +1383,16 @@ struct Engine::Impl {
     ReleaseSRWLockExclusive(&playLock);
     if (playSpace != nullptr) {
       SetEvent(playSpace);
+    }
+    {
+      float peakL = 0.f;
+      float peakR = 0.f;
+      for (int i = 0; i + 1 < samples; i += 2) {
+        peakL = std::max(peakL, std::fabs(extra[i]));
+        peakR = std::max(peakR, std::fabs(extra[i + 1]));
+      }
+      playPeakL.store(peakL, std::memory_order_relaxed);
+      playPeakR.store(peakR, std::memory_order_relaxed);
     }
     const uint32_t play = playbackMask.load(std::memory_order_relaxed);
     if (play != 0) {
@@ -3545,6 +3559,18 @@ void Engine::PushPlayback(const float* interleaved, int frames) {
       WaitForSingleObject(impl_->playSpace, 30);
     }
   }
+}
+
+void Engine::PlaybackPeakStereo(float& left, float& right) const {
+  left = impl_->playPeakL.load(std::memory_order_relaxed);
+  right = impl_->playPeakR.load(std::memory_order_relaxed);
+}
+
+int Engine::PlaybackQueuedFrames() const {
+  AcquireSRWLockShared(&impl_->playLock);
+  const int queued = static_cast<int>(impl_->playRing.Available());
+  ReleaseSRWLockShared(&impl_->playLock);
+  return queued;
 }
 
 void Engine::ClearPlayback() {

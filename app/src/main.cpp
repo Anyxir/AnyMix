@@ -214,6 +214,9 @@ float g_stripMix[anymix::kStrips]{};
 float g_busMix[anymix::kBuses]{};
 float g_busMeter[anymix::kBuses]{};
 float g_busMeterL[anymix::kBuses]{};
+// Level of the file being played (Recorder LEVEL), smoothed like the bus meters.
+float g_playMeterL = 0.f;
+float g_playMeterR = 0.f;
 float g_busMeterR[anymix::kBuses]{};
 float g_navMix[kPageCount]{};
 float g_pageAlpha = 1.f;
@@ -2014,110 +2017,370 @@ void PaintApps(Canvas& g, RECT area, const Palette& pal) {
   }
 }
 
+// Recorder page: a cassette deck. The label strip opens a file, the window shows
+// two reels that turn while audio moves, the time counter and the bus being
+// recorded, and a transport row sits under it. Routing and the folder follow.
+// Playback position. The play thread writes g_playPosMs from the source it
+// decodes (file offset or Media Foundation timestamp); g_playFromMs is where the
+// current run started. The MCI fallback cannot report progress, so it is timed
+// with the wall clock instead (g_playWall).
+std::atomic<int64_t> g_playPosMs{0};
+std::atomic<int64_t> g_playFromMs{0};
+std::atomic<bool> g_playRouted{false};
+std::atomic<bool> g_playWall{false};
+ULONGLONG g_playSegTick = 0;
+// Pause keeps the file (g_playPath) and the position; Play resumes from it.
+// Saved with the app state, so a pause survives a restart.
+bool g_paused = false;
+int64_t g_pauseMs = 0;
+float g_reelAngle = 0.f;
+
+int64_t CurrentPlayMs() {
+  if (g_playWall.load()) {
+    return g_playFromMs.load() + static_cast<int64_t>(GetTickCount64() - g_playSegTick);
+  }
+  int64_t ms = g_playPosMs.load();
+  if (g_playRouted.load() && g_engine != nullptr) {
+    ms -= static_cast<int64_t>(g_engine->PlaybackQueuedFrames()) * 1000 / anymix::kSampleRate;
+  }
+  return std::max(g_playFromMs.load(), ms);
+}
+
+enum TransportIcon { kIconRestart, kIconPlay, kIconPause, kIconStop, kIconRecord };
+
+void DrawTransportIcon(Canvas& g, TransportIcon icon, float cx, float cy, float s, Gdiplus::Color ink) {
+  Gdiplus::SolidBrush brush(ink);
+  if (icon == kIconPlay || icon == kIconRestart) {
+    const float shift = icon == kIconRestart ? s * 0.18f : s * 0.08f;
+    Gdiplus::GraphicsPath tri;
+    Gdiplus::PointF pts[3] = {{cx - s * 0.42f + shift, cy - s * 0.5f},
+                              {cx + s * 0.5f + shift, cy},
+                              {cx - s * 0.42f + shift, cy + s * 0.5f}};
+    if (icon == kIconRestart) {
+      pts[0] = {cx + s * 0.42f + shift, cy - s * 0.5f};
+      pts[1] = {cx - s * 0.4f + shift, cy};
+      pts[2] = {cx + s * 0.42f + shift, cy + s * 0.5f};
+      RECT bar = R(static_cast<int>(cx - s * 0.62f + shift), static_cast<int>(cy - s * 0.5f),
+                   std::max(2, static_cast<int>(s * 0.18f)), static_cast<int>(s));
+      FillRR(g, bar, 1, ink);
+    }
+    tri.AddPolygon(pts, 3);
+    g.FillPath(&brush, &tri);
+  } else if (icon == kIconPause) {
+    const int barW = std::max(3, static_cast<int>(s * 0.28f));
+    const int barH = static_cast<int>(s * 0.92f);
+    const int top = static_cast<int>(cy - s * 0.46f);
+    FillRR(g, R(static_cast<int>(cx - s * 0.38f), top, barW, barH), 2, ink);
+    FillRR(g, R(static_cast<int>(cx + s * 0.38f) - barW, top, barW, barH), 2, ink);
+  } else if (icon == kIconStop) {
+    RECT sq = R(static_cast<int>(cx - s * 0.42f), static_cast<int>(cy - s * 0.42f), static_cast<int>(s * 0.84f),
+                static_cast<int>(s * 0.84f));
+    FillRR(g, sq, 3, ink);
+  } else {
+    g.FillEllipse(&brush, cx - s * 0.46f, cy - s * 0.46f, s * 0.92f, s * 0.92f);
+  }
+}
+
+void DrawReel(Canvas& g, float cx, float cy, float r, float angle, bool active, const Palette& pal) {
+  Gdiplus::SolidBrush rim(g_dark ? Gdiplus::Color(255, 22, 48, 88) : pal.line);
+  g.FillEllipse(&rim, cx - r, cy - r, r * 2.f, r * 2.f);
+  Gdiplus::SolidBrush tape(g_dark ? Gdiplus::Color(255, 10, 24, 46) : Gdiplus::Color(255, 70, 80, 96));
+  const float wound = r * 0.82f;
+  g.FillEllipse(&tape, cx - wound, cy - wound, wound * 2.f, wound * 2.f);
+  const float hub = r * 0.44f;
+  Gdiplus::SolidBrush hubFill(pal.surface);
+  g.FillEllipse(&hubFill, cx - hub, cy - hub, hub * 2.f, hub * 2.f);
+  const Gdiplus::Color spokeInk = active ? pal.accent : pal.dim;
+  Gdiplus::Pen spoke(spokeInk, std::max(2.f, r * 0.09f));
+  for (int k = 0; k < 3; ++k) {
+    const float a = angle + static_cast<float>(k) * 2.0943951f;
+    g.DrawLine(&spoke, cx + std::cos(a) * hub * 0.3f, cy + std::sin(a) * hub * 0.3f, cx + std::cos(a) * hub * 0.92f,
+               cy + std::sin(a) * hub * 0.92f);
+  }
+  Gdiplus::SolidBrush pin(spokeInk);
+  g.FillEllipse(&pin, cx - r * 0.09f, cy - r * 0.09f, r * 0.18f, r * 0.18f);
+}
+
+void DrawTransportButton(Canvas& g, RECT r, TransportIcon icon, bool on, Gdiplus::Color onColor, bool hot,
+                         const Palette& pal, int id, const wchar_t* tip) {
+  if (on) {
+    RECT glow{r.left - 3, r.top - 3, r.right + 3, r.bottom + 3};
+    const int alpha = icon == kIconRecord ? 40 + static_cast<int>(70.f * Pulse(1.2f, 0.f)) : 70;
+    FillRR(g, glow, 14, Fade(onColor, alpha));
+  } else if (hot) {
+    RECT glow{r.left - 1, r.top - 1, r.right + 1, r.bottom + 1};
+    StrokeRR(g, glow, 13, Fade(pal.accent, 110), 1.4f);
+  }
+  FillRR(g, r, 12, on ? onColor : (hot ? pal.surface : pal.line));
+  Gdiplus::Color ink = on ? Gdiplus::Color(255, 255, 255, 255) : pal.text;
+  if (!on && icon == kIconRecord) {
+    ink = pal.clip;
+  }
+  const float cx = (r.left + r.right) * 0.5f;
+  const float cy = (r.top + r.bottom) * 0.5f;
+  DrawTransportIcon(g, icon, cx, cy, 15.f, ink);
+  AddHot(r, id, tip);
+}
+
 void PaintRecord(Canvas& g, RECT area, const Palette& pal) {
-  Text(g, L"Recorder", R(area.left + 16, area.top + 12, 240, 24), pal.text, 16, false);
   const bool rec = g_engine->Recording();
-  ULONGLONG sec = 0;
-  if (rec && g_recStart != 0) {
-    sec = (GetTickCount64() - g_recStart) / 1000;
+  const bool playing = g_playing;
+  const bool active = rec || playing;
+  const int left = area.left + 16;
+  const int areaW = static_cast<int>(area.right - area.left);
+  const int meterColW = 132;
+  const int deckW = ClampInt(areaW - 32 - meterColW - 24, 560, 720);
+  const Gdiplus::Color deckDark = g_dark ? Gdiplus::Color(255, 6, 16, 34) : pal.bg;
+
+  // Header: title and a status pill.
+  Text(g, L"Recorder", R(left, area.top + 10, 240, 26), pal.text, 18, false);
+  {
+    const wchar_t* state = rec ? L"REC" : (playing ? L"PLAYING" : (g_paused ? L"PAUSED" : L"STOPPED"));
+    const Gdiplus::Color tone = rec ? pal.clip : (playing ? pal.ok : (g_paused ? pal.warn : pal.dim));
+    RECT pill = R(left + deckW - 116, area.top + 12, 116, 26);
+    FillRR(g, pill, 13, Fade(tone, g_dark ? 40 : 34));
+    const float blink = rec ? Pulse(1.2f, 0.f) : 1.f;
+    Gdiplus::SolidBrush dot(Fade(tone, static_cast<int>(110 + 145 * blink)));
+    g.FillEllipse(&dot, static_cast<float>(pill.left + 12), static_cast<float>(pill.top + 9), 8.f, 8.f);
+    Text(g, state, R(pill.left + 22, pill.top, pill.right - pill.left - 28, 26), tone, 11, true, true);
   }
-  wchar_t clock[32];
-  swprintf(clock, 32, L"%02u:%02u:%02u", static_cast<unsigned>(sec / 3600),
-           static_cast<unsigned>((sec / 60) % 60), static_cast<unsigned>(sec % 60));
-  Text(g, rec ? L"Recording" : L"Stopped", R(area.left + 16, area.top + 48, 120, 22), rec ? pal.clip : pal.dim, 14,
-       false);
-  Text(g, clock, R(area.left + 140, area.top + 44, 160, 28), pal.text, 20, false);
-  const int columnW = 560;
-  const int previewBus = std::max(0, std::min(anymix::kBuses - 1, g_recBus));
-  bool previewSilent = g_busMute[previewBus];
-  if (!previewSilent && previewBus < anymix::kPhysicalBuses) {
-    bool anySolo = false;
-    for (int i = 0; i < anymix::kPhysicalBuses; ++i) {
-      if (g_busSolo[i]) {
-        anySolo = true;
-      }
-    }
-    previewSilent = anySolo && !g_busSolo[previewBus];
-  }
-  const float previewL = previewSilent ? -60.f : DbOf(g_busMeterL[previewBus]);
-  const float previewR = previewSilent ? -60.f : DbOf(g_busMeterR[previewBus]);
-  const int barW = 42;
-  const int meterTop = area.top + 36;
-  const int meterH = std::max(280, std::min(460, static_cast<int>(area.bottom - area.top) - 72));
-  const int meterX = area.left + columnW + 36;
-  RECT meterL = R(meterX, meterTop, barW, meterH);
-  RECT meterR = R(meterX + barW + 12, meterTop, barW, meterH);
-  DrawMeterPair(g, meterL, meterR, previewL, previewR, pal, previewSilent);
-  Text(g, anymix::kBusNames[previewBus], R(meterL.left - 8, meterTop + meterH + 6, barW * 2 + 28, 22), pal.text, 16,
-       true);
-  DrawSelector(g, R(area.left + 16, area.top + 88, 280, 40), L"Bus", anymix::kBusNames[g_recBus], true, pal, 4000,
-               L"Bus written into the recording.");
-  const int routeCols = 5;
-  const int routeW = 44;
-  const int routeH = 30;
-  const int routeGap = 6;
-  const int gridW = routeCols * routeW + (routeCols - 1) * routeGap;
-  auto routeGrid = [&](int originX, int originY, uint32_t mask, int idBase, const wchar_t* tip) {
-    for (int bus = 0; bus < anymix::kBuses; ++bus) {
-      const int col = bus % routeCols;
-      const int row = bus / routeCols;
-      RECT btn = R(originX + col * (routeW + routeGap), originY + row * (routeH + routeGap), routeW, routeH);
-      DrawButton(g, btn, anymix::kBusNames[bus], (mask & (1u << bus)) != 0, row == 0 ? pal.accent : pal.solo, pal,
-                 g_hover == idBase + bus, 12.f);
-      AddHot(btn, idBase + bus, tip);
-    }
-  };
-  Text(g, L"Record out", R(area.left + 16, area.top + 136, gridW, 20), pal.dim, 12, false);
-  routeGrid(area.left + 16, area.top + 158, g_recMask, 4200,
-            L"While recording, also send that signal here. Several buses can be on.");
-  const int playX = area.left + 16 + gridW + 28;
-  Text(g, L"Play out", R(playX, area.top + 136, gridW, 20), pal.dim, 12, false);
-  routeGrid(playX, area.top + 158, g_playMask, 4300,
-            L"Play the file into these buses. Several can be on. None plays through Windows.");
-  const wchar_t* formatName = kRecFormats[std::max(0, std::min(kRecFormatCount - 1, g_recFormat))].label;
-  RECT format = R(area.left + 308, area.top + 88, 200, 40);
-  FillRR(g, format, 8, pal.surface);
-  Text(g, L"Format", R(format.left + 10, format.top + 4, 70, 32), pal.dim, 12, false);
-  Text(g, formatName, R(format.left + 78, format.top + 4, 100, 32), pal.text, 13, false);
-  AddHot(format, 4007, L"File type: WAV, MP3, FLAC, AAC, or WMA.");
-  RECT record = R(area.left + 16, area.top + 236, 100, 32);
-  RECT stop = R(area.left + 124, area.top + 236, 100, 32);
-  DrawButton(g, record, L"Record", rec, pal.clip, pal, g_hover == 4001);
-  DrawButton(g, stop, L"Stop", false, pal.accent, pal, g_hover == 4002);
-  AddHot(record, 4001, L"Start recording the selected bus.");
-  AddHot(stop, 4002, L"Stop recording and save it in the chosen format.");
-  if (g_encodeState.load() == 1) {
-    Text(g, L"Encoding...", R(area.left + 236, area.top + 240, 220, 24), pal.warn, 13, false);
-  } else if (g_encodeState.load() == 3) {
-    Text(g, L"Could not encode. WAV was kept.", R(area.left + 236, area.top + 240, 280, 24), pal.clip, 13, false);
-  }
-  Text(g, L"Folder", R(area.left + 16, area.top + 282, 80, 22), pal.dim, 13, false);
-  RECT folder = R(area.left + 16, area.top + 306,
-                  ClampInt(static_cast<int>(area.right - area.left - 32), 200, 560), 36);
-  FillRR(g, folder, 8, pal.surface);
-  Text(g, g_folder, R(folder.left + 10, folder.top, folder.right - folder.left - 20, 36), pal.text, 13, false);
-  AddHot(folder, 4003, L"Choose the recording folder.");
-  if (rec) {
-    Text(g, g_engine->RecordingPath(), R(area.left + 16, area.top + 352, columnW - 8, 22), pal.dim, 12, false);
-  }
-  Text(g, L"Playback", R(area.left + 16, area.top + 384, 200, 22), pal.text, 15, false);
-  RECT last = R(area.left + 16, area.top + 414, 150, 32);
-  RECT open = R(area.left + 174, area.top + 414, 120, 32);
-  RECT halt = R(area.left + 302, area.top + 414, 90, 32);
-  DrawButton(g, last, L"Last recording", false, pal.accent, pal, g_hover == 4004);
-  DrawButton(g, open, L"Open file", false, pal.accent, pal, g_hover == 4005);
-  DrawButton(g, halt, L"Stop", g_playing, pal.mute, pal, g_hover == 4006);
-  AddHot(last, 4004, L"Play the newest recording in the folder.");
-  AddHot(open, 4005, L"Play a WAV, MP3, FLAC, AAC, WMA, OGG, or another audio file.");
-  AddHot(halt, 4006, L"Stop playback.");
+
+  // Deck card.
+  const int deckTop = area.top + 50;
+  const int deckH = 250;
+  RECT deck = R(left, deckTop, deckW, deckH);
+  FillRR(g, deck, 16, pal.strip);
+  StrokeRR(g, deck, 16, Fade(pal.line, 200), 1.f);
+
+  // Label strip: the file that plays, or how to get one.
   const wchar_t* shown = g_playPath[0] != 0 ? g_playPath : g_lastTake;
-  const wchar_t* leaf = shown;
+  const wchar_t* leaf = nullptr;
   if (shown != nullptr && shown[0] != 0) {
     const wchar_t* slash = wcsrchr(shown, L'\\');
-    if (slash != nullptr && slash[1] != 0) {
-      leaf = slash + 1;
+    leaf = (slash != nullptr && slash[1] != 0) ? slash + 1 : shown;
+  }
+  RECT label = R(left + 14, deckTop + 14, deckW - 28, 50);
+  const bool labelHot = g_hover == 4005;
+  FillRR(g, label, 10, labelHot ? pal.line : pal.surface);
+  FillRR(g, R(label.left, label.top + 10, 4, 30), 2, leaf != nullptr ? pal.accent : pal.dim);
+  if (rec) {
+    const wchar_t* path = g_engine->RecordingPath();
+    const wchar_t* slash = path != nullptr ? wcsrchr(path, L'\\') : nullptr;
+    Text(g, slash != nullptr ? slash + 1 : L"New recording", R(label.left + 16, label.top + 6, label.right - label.left - 28, 20),
+         pal.text, 13, false);
+    Text(g, L"Recording into the folder below", R(label.left + 16, label.top + 26, label.right - label.left - 28, 18),
+         pal.clip, 11, false);
+  } else if (leaf != nullptr) {
+    Text(g, leaf, R(label.left + 16, label.top + 6, label.right - label.left - 28, 20), pal.text, 13, false);
+    const wchar_t* sub = g_encodeState.load() == 1   ? L"Encoding..."
+                         : g_encodeState.load() == 3 ? L"Could not encode. WAV was kept."
+                         : playing                   ? L"Playing. Click to choose another file"
+                         : g_paused                  ? L"Paused. Play resumes where you stopped"
+                                                     : L"Click to choose another file";
+    const Gdiplus::Color subInk = g_encodeState.load() == 3 ? pal.clip
+                                  : g_encodeState.load() == 1 ? pal.warn
+                                  : playing                   ? pal.ok
+                                  : g_paused                  ? pal.warn
+                                                              : pal.dim;
+    Text(g, sub, R(label.left + 16, label.top + 26, label.right - label.left - 28, 18), subInk, 11, false);
+  } else {
+    Text(g, L"Click to choose an audio file to play", R(label.left + 16, label.top + 6, label.right - label.left - 28, 20),
+         pal.text, 13, false);
+    Text(g, L"or press Record below", R(label.left + 16, label.top + 26, label.right - label.left - 28, 18), pal.dim,
+         11, false);
+  }
+  AddHot(label, 4005, L"Play a WAV, MP3, FLAC, AAC, WMA, OGG, or another audio file.");
+
+  // Cassette window: reels, tape, time counter, recorded bus.
+  RECT win = R(left + 14, deckTop + 76, deckW - 28, 118);
+  FillRR(g, win, 14, deckDark);
+  const float cy = (win.top + win.bottom) * 0.5f;
+  const float reelR = 40.f;
+  const float reelL = static_cast<float>(win.left) + 22.f + reelR;
+  const float reelRt = static_cast<float>(win.right) - 22.f - reelR;
+  if (active) {
+    g_reelAngle += g_frameDt * (rec ? 2.4f : 3.2f);
+    if (g_reelAngle > 62.8318f) {
+      g_reelAngle -= 62.8318f;
     }
-    Text(g, leaf, R(area.left + 16, area.top + 454, columnW - 8, 22), g_playing ? pal.ok : pal.dim, 13, false);
+  }
+  Gdiplus::Pen tapeLine(g_dark ? Gdiplus::Color(255, 40, 66, 104) : Gdiplus::Color(255, 120, 130, 146), 3.f);
+  g.DrawLine(&tapeLine, reelL, cy + reelR * 0.82f, reelRt, cy + reelR * 0.82f);
+  DrawReel(g, reelL, cy, reelR, g_reelAngle, active, pal);
+  DrawReel(g, reelRt, cy, reelR, g_reelAngle * 0.82f, active, pal);
+  const float cx = (win.left + win.right) * 0.5f;
+  ULONGLONG ms = 0;
+  if (rec && g_recStart != 0) {
+    ms = GetTickCount64() - g_recStart;
+  } else if (playing) {
+    ms = static_cast<ULONGLONG>(std::max<int64_t>(0, CurrentPlayMs()));
+  } else if (g_paused) {
+    ms = static_cast<ULONGLONG>(std::max<int64_t>(0, g_pauseMs));
+  }
+  const ULONGLONG sec = ms / 1000;
+  wchar_t clock[32];
+  swprintf(clock, 32, L"%02u:%02u:%02u", static_cast<unsigned>(sec / 3600), static_cast<unsigned>((sec / 60) % 60),
+           static_cast<unsigned>(sec % 60));
+  RECT counter = R(static_cast<int>(cx) - 84, static_cast<int>(cy) - 26, 168, 52);
+  FillRR(g, counter, 12, g_dark ? Gdiplus::Color(255, 2, 8, 20) : pal.surface);
+  StrokeRR(g, counter, 12, Fade(rec ? pal.clip : (playing ? pal.ok : (g_paused ? pal.warn : pal.line)), active ? 200 : 255),
+           1.2f);
+  Text(g, clock, R(counter.left, counter.top + 2, 168, 34), rec ? pal.clip : pal.text, 24, true, true);
+  Text(g, rec ? L"RECORDING" : (playing ? L"PLAYBACK" : (g_paused ? L"PAUSED" : L"ELAPSED")),
+       R(counter.left, counter.top + 32, 168, 16),
+       pal.dim, 9, true);
+
+  // Level of the recorded bus, left of the counter.
+  const int busIdx = std::max(0, std::min(anymix::kBuses - 1, g_recBus));
+  bool busSilent = g_busMute[busIdx];
+  if (!busSilent && busIdx < anymix::kPhysicalBuses) {
+    bool anySolo = false;
+    for (int i = 0; i < anymix::kPhysicalBuses; ++i) {
+      anySolo = anySolo || g_busSolo[i];
+    }
+    busSilent = anySolo && !g_busSolo[busIdx];
+  }
+  const float dbL = busSilent ? -60.f : DbOf(g_busMeterL[busIdx]);
+  const float dbR = busSilent ? -60.f : DbOf(g_busMeterR[busIdx]);
+  // LEVEL shows the file being played; the big meter on the right shows the
+  // bus being recorded.
+  const float playDbL = DbOf(g_playMeterL);
+  const float playDbR = DbOf(g_playMeterR);
+  {
+    const int gapL = static_cast<int>(reelL + reelR) + 14;
+    const int gapR = counter.left - 14;
+    const int barW = gapR - gapL;
+    if (barW >= 40) {
+      for (int ch = 0; ch < 2; ++ch) {
+        const float db = ch == 0 ? playDbL : playDbR;
+        const float t = std::max(0.f, std::min(1.f, anymix::ui::MeterMarkT(static_cast<int>(std::max(-60.f, db)))));
+        RECT track = R(gapL, static_cast<int>(cy) - 9 + ch * 12, barW, 6);
+        FillRR(g, track, 3, pal.line);
+        const int lit = static_cast<int>(t * barW);
+        if (lit > 0) {
+          const Gdiplus::Color c = db > -3.f ? pal.clip : (db > -12.f ? pal.warn : pal.meter);
+          FillRR(g, R(gapL, track.top, lit, 6), 3, c);
+        }
+      }
+      Text(g, L"LEVEL", R(gapL, static_cast<int>(cy) - 28, barW, 14), pal.dim, 9, false);
+    }
+  }
+  // Recorded bus badge, right of the counter.
+  {
+    const int gapL = counter.right + 14;
+    const int gapR = static_cast<int>(reelRt - reelR) - 14;
+    const int badgeW = std::min(96, gapR - gapL);
+    if (badgeW >= 48) {
+      RECT badge = R(gapL + (gapR - gapL - badgeW) / 2, static_cast<int>(cy) - 18, badgeW, 36);
+      const bool hot = g_hover == 4000;
+      FillRR(g, badge, 10, hot ? pal.line : pal.surface);
+      StrokeRR(g, badge, 10, rec ? pal.clip : Fade(pal.accent, 170), 1.3f);
+      Text(g, L"INPUT", R(badge.left, badge.top + 3, badgeW, 12), pal.dim, 9, true);
+      Text(g, anymix::kBusNames[busIdx], R(badge.left, badge.top + 14, badgeW, 20), rec ? pal.clip : pal.text, 14,
+           true, true);
+      AddHot(badge, 4000, L"Bus written into the recording.");
+    }
+  }
+
+  // Info chips: rate, channels, file type.
+  {
+    int x = left + 14;
+    const int y = deckTop + deckH - 44;
+    auto chip = [&](const wchar_t* text, int w, int id, const wchar_t* tip) {
+      RECT r = R(x, y, w, 28);
+      const bool hot = id != 0 && g_hover == id;
+      FillRR(g, r, 14, hot ? pal.line : deckDark);
+      Text(g, text, r, id != 0 ? pal.text : pal.dim, 11, true);
+      if (id != 0) {
+        AddHot(r, id, tip);
+      }
+      x += w + 8;
+    };
+    wchar_t rate[24];
+    swprintf(rate, 24, L"%d Hz", anymix::kSampleRate);
+    chip(rate, 84, 0, nullptr);
+    chip(L"2 Ch", 60, 0, nullptr);
+    const wchar_t* formatName = kRecFormats[std::max(0, std::min(kRecFormatCount - 1, g_recFormat))].label;
+    wchar_t format[32];
+    swprintf(format, 32, L"%ls  \x25BE", formatName);
+    chip(format, 92, 4007, L"File type: WAV, MP3, FLAC, AAC, or WMA.");
+  }
+
+  // Transport row.
+  {
+    const int bw = 64;
+    const int bh = 48;
+    const int gap = 14;
+    const int total = 5 * bw + 4 * gap;
+    int x = left + (deckW - total) / 2;
+    const int y = deckTop + deckH + 16;
+    DrawTransportButton(g, R(x, y, bw, bh), kIconRestart, false, pal.accent, g_hover == 4008, pal, 4008,
+                        L"Play the file again from the start.");
+    x += bw + gap;
+    DrawTransportButton(g, R(x, y, bw, bh), kIconPlay, playing, pal.ok, g_hover == 4009, pal, 4009,
+                        g_paused ? L"Resume where you paused."
+                                 : L"Play the chosen file, or the newest recording in the folder.");
+    x += bw + gap;
+    DrawTransportButton(g, R(x, y, bw, bh), kIconPause, g_paused, pal.warn, g_hover == 4011, pal, 4011,
+                        L"Pause the playback and keep the position. Play resumes from there, even after a restart.");
+    x += bw + gap;
+    DrawTransportButton(g, R(x, y, bw, bh), kIconStop, false, pal.accent, g_hover == 4010, pal, 4010,
+                        L"Stop the recording or the playback.");
+    x += bw + gap;
+    DrawTransportButton(g, R(x, y, bw, bh), kIconRecord, rec, pal.clip, g_hover == 4001, pal, 4001,
+                        L"Record the selected bus. Press again to stop and save.");
+  }
+
+  // Routing card: the buses the played file goes to.
+  const int routeTop = deckTop + deckH + 80;
+  const int routeH = 116;
+  RECT routeCard = R(left, routeTop, deckW, routeH);
+  FillRR(g, routeCard, 16, pal.strip);
+  {
+    const int routeCols = 5;
+    const int routeGap = 8;
+    const int routeW = (deckW - 28 - (routeCols - 1) * routeGap) / routeCols;
+    const int routeBtnH = 30;
+    const int gridW = routeCols * routeW + (routeCols - 1) * routeGap;
+    auto routeGrid = [&](int originX, int originY, uint32_t mask, int idBase, const wchar_t* tip) {
+      for (int bus = 0; bus < anymix::kBuses; ++bus) {
+        const int col = bus % routeCols;
+        const int row = bus / routeCols;
+        RECT btn = R(originX + col * (routeW + routeGap), originY + row * (routeBtnH + routeGap), routeW, routeBtnH);
+        DrawButton(g, btn, anymix::kBusNames[bus], (mask & (1u << bus)) != 0, row == 0 ? pal.accent : pal.solo, pal,
+                   g_hover == idBase + bus, 12.f);
+        AddHot(btn, idBase + bus, tip);
+      }
+    };
+    const int playX = left + 14;
+    Text(g, L"Play to", R(playX, routeTop + 10, 120, 18), pal.dim, 12, false);
+    if (g_playMask == 0) {
+      Text(g, L"No bus selected: the file plays silently", R(playX + 120, routeTop + 10, gridW - 120, 18), pal.warn,
+           11, false);
+    }
+    routeGrid(playX, routeTop + 34, g_playMask, 4300,
+              L"Play the file into these buses. Several can be on. With none, nothing is heard.");
+  }
+
+  // Folder.
+  const int folderTop = routeTop + routeH + 14;
+  RECT folder = R(left, folderTop, deckW, 40);
+  FillRR(g, folder, 12, g_hover == 4003 ? pal.line : pal.strip);
+  Text(g, L"Folder", R(folder.left + 14, folder.top, 60, 40), pal.dim, 12, false);
+  Text(g, g_folder, R(folder.left + 74, folder.top, deckW - 88, 40), pal.text, 12, false);
+  AddHot(folder, 4003, L"Choose the recording folder.");
+
+  // Big meter for the recorded bus.
+  {
+    const int barW = 40;
+    const int meterTop = deckTop + 18;
+    const int meterH = std::max(260, folderTop + 40 - meterTop - 30);
+    const int meterX = left + deckW + 24 + (meterColW - (barW * 2 + 12)) / 2;
+    RECT meterL = R(meterX, meterTop, barW, meterH);
+    RECT meterR = R(meterX + barW + 12, meterTop, barW, meterH);
+    DrawMeterPair(g, meterL, meterR, dbL, dbR, pal, busSilent);
+    Text(g, anymix::kBusNames[busIdx], R(meterL.left - 8, meterTop + meterH + 6, barW * 2 + 28, 22), pal.text, 15,
+         true);
   }
 }
 
@@ -4265,7 +4528,56 @@ constexpr uint32_t kPlaceMagic = 0x43414C50u;
 float StoredStripGain(int strip);
 float StoredBusGain(int bus);
 
+// Where playback stopped: the file and the position, so a pause (or quitting
+// while a file plays) resumes there on the next launch. App-wide, not per mix
+// mode, so it lives in the root key next to the other app settings.
+void SavePlayResume() {
+  HKEY key = nullptr;
+  if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\AnyMix", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
+                      nullptr) != ERROR_SUCCESS) {
+    return;
+  }
+  const bool keep = (g_playing || g_paused) && g_playPath[0] != 0;
+  if (keep) {
+    const ULONGLONG ms = static_cast<ULONGLONG>(std::max<int64_t>(0, g_playing ? CurrentPlayMs() : g_pauseMs));
+    RegSetValueExW(key, L"ResumePath", 0, REG_SZ, reinterpret_cast<const BYTE*>(g_playPath),
+                   static_cast<DWORD>((wcslen(g_playPath) + 1) * sizeof(wchar_t)));
+    RegSetValueExW(key, L"ResumeMs", 0, REG_QWORD, reinterpret_cast<const BYTE*>(&ms), sizeof(ms));
+  } else {
+    RegDeleteValueW(key, L"ResumePath");
+    RegDeleteValueW(key, L"ResumeMs");
+  }
+  RegCloseKey(key);
+}
+
+void LoadPlayResume() {
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\AnyMix", 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
+    return;
+  }
+  wchar_t path[MAX_PATH]{};
+  DWORD size = sizeof(path) - sizeof(wchar_t);
+  DWORD type = 0;
+  ULONGLONG ms = 0;
+  DWORD msSize = sizeof(ms);
+  DWORD msType = 0;
+  const bool havePath = RegQueryValueExW(key, L"ResumePath", nullptr, &type, reinterpret_cast<BYTE*>(path), &size) ==
+                            ERROR_SUCCESS &&
+                        type == REG_SZ;
+  const bool haveMs = RegQueryValueExW(key, L"ResumeMs", nullptr, &msType, reinterpret_cast<BYTE*>(&ms), &msSize) ==
+                          ERROR_SUCCESS &&
+                      msType == REG_QWORD;
+  RegCloseKey(key);
+  if (havePath && haveMs && path[0] != 0 && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
+    wcsncpy(g_playPath, path, MAX_PATH - 1);
+    g_playPath[MAX_PATH - 1] = 0;
+    g_pauseMs = static_cast<int64_t>(ms);
+    g_paused = true;
+  }
+}
+
 void SaveState(bool flush = false) {
+  SavePlayResume();
   if (g_holdMix) {
     return;
   }
@@ -4510,6 +4822,7 @@ void LoadState() {
     } else {
       g_recMask = 0;
     }
+    g_recMask = 0;  // "Monitor while recording" was removed from the Recorder.
   }
   routeValue = 0;
   routeSize = sizeof(routeValue);
@@ -5322,7 +5635,7 @@ struct PlayCursor {
 };
 
 bool FeedPlayback(const BYTE* data, DWORD bytes, int channels, int rate, int bits, PlayCursor& cursor) {
-  if (g_engine == nullptr || g_playMask == 0 || data == nullptr || bits != 16 || channels < 1 || channels > 8 ||
+  if (g_engine == nullptr || data == nullptr || bits != 16 || channels < 1 || channels > 8 ||
       rate < 8000 || rate > 192000) {
     return false;
   }
@@ -5382,11 +5695,18 @@ bool PlayReaderToBus(IMFSourceReader* reader) {
   CoTaskMemFree(format);
   PlayCursor cursor;
   bool heard = false;
+  g_playRouted.store(true);
   while (!g_playStop.load()) {
     DWORD flags = 0;
+    LONGLONG stamp = 0;
     IMFSample* sample = nullptr;
     const HRESULT read = reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), 0, nullptr, &flags,
-                                            nullptr, &sample);
+                                            &stamp, &sample);
+    if (SUCCEEDED(read) && sample != nullptr) {
+      LONGLONG span = 0;
+      sample->GetSampleDuration(&span);
+      g_playPosMs.store((stamp + span) / 10000);
+    }
     if (FAILED(read) || (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0) {
       if (sample != nullptr) {
         sample->Release();
@@ -5463,7 +5783,18 @@ bool PlayWithFoundation(const wchar_t* path) {
     }
     return false;
   }
-  if (g_playMask != 0) {
+  if (g_playFromMs.load() > 0) {
+    PROPVARIANT at;
+    PropVariantInit(&at);
+    at.vt = VT_I8;
+    at.hVal.QuadPart = g_playFromMs.load() * 10000;
+    reader->SetCurrentPosition(GUID_NULL, at);
+    PropVariantClear(&at);
+  }
+  // Always through the engine: the Play to buses decide where it is heard, and
+  // with none selected nothing is. Windows output (the fallback below) would go
+  // to the default device instead, which is a mixer strip routed to a bus.
+  if (g_engine != nullptr) {
     const bool heard = PlayReaderToBus(reader);
     reader->Release();
     MFShutdown();
@@ -5506,9 +5837,13 @@ bool PlayWithFoundation(const wchar_t* path) {
   bool heard = false;
   while (!g_playStop.load()) {
     DWORD flags = 0;
+    LONGLONG stamp = 0;
     IMFSample* sample = nullptr;
     const HRESULT read = reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), 0, nullptr, &flags,
-                                            nullptr, &sample);
+                                            &stamp, &sample);
+    if (SUCCEEDED(read) && sample != nullptr) {
+      g_playPosMs.store(stamp / 10000);
+    }
     if (FAILED(read) || (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0) {
       if (sample != nullptr) {
         sample->Release();
@@ -5584,7 +5919,24 @@ bool PlayPcmWav(const wchar_t* path) {
   waveFormat.wBitsPerSample = bits;
   waveFormat.nBlockAlign = static_cast<WORD>(channels * bits / 8);
   waveFormat.nAvgBytesPerSec = rate * waveFormat.nBlockAlign;
-  if (g_playMask != 0) {
+  const DWORD block = waveFormat.nBlockAlign == 0 ? 1 : waveFormat.nBlockAlign;
+  uint64_t skip = static_cast<uint64_t>(std::max<int64_t>(0, g_playFromMs.load())) * rate / 1000 * block;
+  if (skip >= dataBytes) {
+    skip = 0;
+  }
+  if (skip > 0) {
+    LARGE_INTEGER at{};
+    at.QuadPart = static_cast<LONGLONG>(44 + skip);
+    SetFilePointerEx(file, at, nullptr, FILE_BEGIN);
+    dataBytes -= static_cast<uint32_t>(skip);
+  }
+  uint64_t played = skip;
+  auto notePosition = [&](DWORD bytes) {
+    played += bytes;
+    g_playPosMs.store(static_cast<int64_t>(played / block * 1000 / rate));
+  };
+  if (g_engine != nullptr) {
+    g_playRouted.store(true);
     if (bits != 16) {
       CloseHandle(file);
       return false;
@@ -5607,6 +5959,7 @@ bool PlayPcmWav(const wchar_t* path) {
       }
       heard = true;
       left -= read;
+      notePosition(read);
     }
     CloseHandle(file);
     return heard;
@@ -5630,6 +5983,7 @@ bool PlayPcmWav(const wchar_t* path) {
     }
     heard = true;
     left -= read;
+    notePosition(read);
   }
   stream.Drain();
   stream.Close();
@@ -5647,24 +6001,30 @@ bool PlayWithMci(const wchar_t* path) {
     escaped.push_back(*letter);
   }
   wchar_t cmd[MAX_PATH * 4];
-  swprintf(cmd, MAX_PATH * 4, L"open \"%s\" alias anymixplay", escaped.c_str());
+  swprintf(cmd, MAX_PATH * 4, L"open \"%ls\" alias anymixplay", escaped.c_str());
   if (mciSendStringW(cmd, nullptr, 0, nullptr) != 0) {
     const wchar_t* ext = wcsrchr(path, L'.');
     const wchar_t* type = (ext != nullptr && _wcsicmp(ext, L".mp3") == 0) ? L"mpegvideo" : L"waveaudio";
-    swprintf(cmd, MAX_PATH * 4, L"open \"%s\" type %s alias anymixplay", escaped.c_str(), type);
+    swprintf(cmd, MAX_PATH * 4, L"open \"%ls\" type %ls alias anymixplay", escaped.c_str(), type);
     if (mciSendStringW(cmd, nullptr, 0, nullptr) != 0) {
       return false;
     }
   }
-  const MCIERROR played = mciSendStringW(L"play anymixplay wait", nullptr, 0, nullptr);
+  mciSendStringW(L"set anymixplay time format milliseconds", nullptr, 0, nullptr);
+  wchar_t play[64];
+  swprintf(play, 64, L"play anymixplay from %lld wait", static_cast<long long>(std::max<int64_t>(0, g_playFromMs.load())));
+  g_playSegTick = GetTickCount64();
+  g_playWall.store(true);
+  const MCIERROR played = mciSendStringW(play, nullptr, 0, nullptr);
   mciSendStringW(L"close anymixplay", nullptr, 0, nullptr);
   return played == 0 && !g_playStop.load();
 }
 
 DWORD WINAPI PlayProc(LPVOID param) {
   auto* path = static_cast<wchar_t*>(param);
-  const bool played = PlayPcmWav(path) || (!g_playStop.load() && PlayWithFoundation(path)) ||
-                      (!g_playStop.load() && PlayWithMci(path));
+  // No MCI fallback: MCI plays through the Windows default device and would
+  // ignore the Play to buses.
+  const bool played = PlayPcmWav(path) || (!g_playStop.load() && PlayWithFoundation(path));
   if (!played && !g_playStop.load() && g_mainWindow != nullptr) {
     MessageBoxW(g_mainWindow, L"Windows cannot play this file.", L"AnyMix", MB_OK | MB_ICONWARNING);
   }
@@ -5673,7 +6033,7 @@ DWORD WINAPI PlayProc(LPVOID param) {
   return 0;
 }
 
-bool StartPlayback(HWND window, const wchar_t* path) {
+bool StartPlayback(HWND window, const wchar_t* path, int64_t fromMs = 0) {
   if (path == nullptr || path[0] == 0 || wcschr(path, L'"') != nullptr) {
     MessageBoxW(window, L"Cannot play this file.", L"AnyMix", MB_OK | MB_ICONWARNING);
     return false;
@@ -5691,6 +6051,12 @@ bool StartPlayback(HWND window, const wchar_t* path) {
   wcsncpy(g_playPath, copy, MAX_PATH - 1);
   g_playPath[MAX_PATH - 1] = 0;
   g_playing = true;
+  g_paused = false;
+  g_playFromMs.store(std::max<int64_t>(0, fromMs));
+  g_playPosMs.store(std::max<int64_t>(0, fromMs));
+  g_playRouted.store(false);
+  g_playWall.store(false);
+  g_playSegTick = GetTickCount64();
   g_playThread = CreateThread(nullptr, 0, PlayProc, copy, 0, nullptr);
   if (g_playThread == nullptr) {
     delete[] copy;
@@ -5706,7 +6072,7 @@ void RememberNewestTake() {
     return;
   }
   wchar_t pattern[MAX_PATH];
-  swprintf(pattern, MAX_PATH, L"%s\\*.wav", g_folder);
+  swprintf(pattern, MAX_PATH, L"%ls\\*.wav", g_folder);
   WIN32_FIND_DATAW found{};
   const HANDLE handle = FindFirstFileW(pattern, &found);
   if (handle == INVALID_HANDLE_VALUE) {
@@ -5720,7 +6086,7 @@ void RememberNewestTake() {
     }
     if (bestName[0] == 0 || CompareFileTime(&found.ftLastWriteTime, &best) > 0) {
       best = found.ftLastWriteTime;
-      swprintf(bestName, MAX_PATH, L"%s\\%s", g_folder, found.cFileName);
+      swprintf(bestName, MAX_PATH, L"%ls\\%ls", g_folder, found.cFileName);
     }
   } while (FindNextFileW(handle, &found));
   FindClose(handle);
@@ -5743,6 +6109,26 @@ void PlayLastTake(HWND window) {
     return;
   }
   StartPlayback(window, g_lastTake);
+}
+
+void BeginEncode(const wchar_t* wav);
+
+// Stops the take and saves it in the chosen format (WAV directly, the others
+// through the encoder).
+void StopRecordAndSave() {
+  g_engine->StopRecording();
+  g_recStart = 0;
+  const wchar_t* path = g_engine->RecordingPath();
+  if (path != nullptr && path[0] != 0) {
+    const int format = std::max(0, std::min(kRecFormatCount - 1, g_recFormat));
+    if (kRecFormats[format].kind == kRecWav) {
+      wcsncpy(g_lastTake, path, MAX_PATH - 1);
+      g_lastTake[MAX_PATH - 1] = 0;
+      g_encodeState.store(0);
+    } else {
+      BeginEncode(path);
+    }
+  }
 }
 
 void OpenAudioFile(HWND window) {
@@ -6316,26 +6702,54 @@ void OnClick(HWND window, int id) {
     }
     g_pop = 0;
   } else if (id == 4001) {
-    std::wstring error;
-    if (!g_engine->StartRecording(g_recBus, g_folder, error)) {
-      MessageBoxW(window, error.c_str(), L"AnyMix", MB_OK | MB_ICONWARNING);
+    if (g_engine->Recording()) {
+      StopRecordAndSave();
     } else {
-      g_recStart = GetTickCount64();
-    }
-  } else if (id == 4002) {
-    g_engine->StopRecording();
-    g_recStart = 0;
-    const wchar_t* path = g_engine->RecordingPath();
-    if (path != nullptr && path[0] != 0) {
-      const int format = std::max(0, std::min(kRecFormatCount - 1, g_recFormat));
-      if (kRecFormats[format].kind == kRecWav) {
-        wcsncpy(g_lastTake, path, MAX_PATH - 1);
-        g_lastTake[MAX_PATH - 1] = 0;
-        g_encodeState.store(0);
+      std::wstring error;
+      if (!g_engine->StartRecording(g_recBus, g_folder, error)) {
+        MessageBoxW(window, error.c_str(), L"AnyMix", MB_OK | MB_ICONWARNING);
       } else {
-        BeginEncode(path);
+        g_recStart = GetTickCount64();
       }
     }
+  } else if (id == 4002) {
+    StopRecordAndSave();
+  } else if (id == 4008 || id == 4009 || (id == 4011 && g_paused)) {
+    // 4008 restarts from the top. 4009 plays, resuming a pause; pressing Pause
+    // again while paused resumes too.
+    if (id == 4009 && g_playing) {
+      return;
+    }
+    const int64_t from = (id != 4008 && g_paused) ? g_pauseMs : 0;
+    if (g_engine->Recording()) {
+      MessageBoxW(window, L"Stop the recording before playing it back.", L"AnyMix", MB_OK | MB_ICONINFORMATION);
+    } else if (g_playPath[0] != 0 && GetFileAttributesW(g_playPath) != INVALID_FILE_ATTRIBUTES) {
+      wchar_t again[MAX_PATH];
+      wcsncpy(again, g_playPath, MAX_PATH - 1);
+      again[MAX_PATH - 1] = 0;
+      StartPlayback(window, again, from);
+    } else {
+      g_paused = false;
+      PlayLastTake(window);
+    }
+    SavePlayResume();
+  } else if (id == 4011) {
+    if (g_playing) {
+      g_pauseMs = CurrentPlayMs();
+      StopPlayback();
+      g_paused = true;
+      SavePlayResume();
+    }
+  } else if (id == 4010) {
+    if (g_engine->Recording()) {
+      StopRecordAndSave();
+    }
+    if (g_playing) {
+      StopPlayback();
+    }
+    g_paused = false;
+    g_pauseMs = 0;
+    SavePlayResume();
   } else if (id == 4007) {
     g_pop = 4007;
     g_popScroll = 0;
@@ -6545,6 +6959,13 @@ void TickMeters() {
     FollowPeak(g_busMeterR[i], right);
     g_busMeter[i] = std::max(g_busMeterL[i], g_busMeterR[i]);
     Approach(g_busMix[i], PointerOnBus(i) ? 1.f : 0.f);
+  }
+  {
+    float left = 0.f;
+    float right = 0.f;
+    g_engine->PlaybackPeakStereo(left, right);
+    FollowPeak(g_playMeterL, g_playing ? left : 0.f);
+    FollowPeak(g_playMeterR, g_playing ? right : 0.f);
   }
   for (int i = 0; i < kPageCount; ++i) {
     const bool on = g_page == static_cast<Page>(i) || g_hover == NavId(i);
@@ -7902,6 +8323,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int show) 
   LoadStartWithWindows();
   LoadAuxDefault();
   LoadState();
+  LoadPlayResume();
+  // The Recorder no longer offers "Monitor while recording"; a mask saved by an
+  // older build must not keep copying the take to buses nobody can see.
+  g_recMask = 0;
   LoadNoiseGate();
   LoadVstLocal();
   if (g_folder[0] == 0) {

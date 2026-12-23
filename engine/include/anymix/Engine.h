@@ -65,6 +65,10 @@ class Engine {
   void SetPlaybackMask(uint32_t mask);
   void PushPlayback(const float* interleaved, int frames);
   void ClearPlayback();
+  // Frames pushed with PushPlayback that the mixer has not played yet.
+  int PlaybackQueuedFrames() const;
+  // Peak of the played file in the last block, whatever buses it goes to.
+  void PlaybackPeakStereo(float& left, float& right) const;
 
   bool DriverConnected() const;
   const wchar_t* DeviceError() const;
