@@ -148,7 +148,8 @@ Page g_page = kMixer;
 const wchar_t kRegRoot[] = L"Software\\AnyMix";
 const wchar_t* g_mixReg = kRegRoot;
 bool g_holdMix = false;
-int g_mode = 0;
+// Written by the UI thread, read by the control pipe thread.
+std::atomic<int> g_mode{0};
 int g_vstStrip = anymix::kMic1;
 int g_vstScroll = 0;
 int g_vstVisible = 12;
@@ -5388,7 +5389,8 @@ void SelectMode(int mode) {
   }
 }
 
-// Local control pipe. AnyControl sends one ASCII message and reads OK or ERROR.
+// Local control pipe. A client sends one ASCII message and reads OK or ERROR.
+// GET_STATUS answers OK MODE=<name> and changes nothing.
 // Audio mode changes stay on the UI thread. The pipe thread never touches the engine.
 constexpr UINT WM_APP_MIX_CONTROL = WM_APP + 42;
 constexpr wchar_t kControlPipeName[] = L"\\\\.\\pipe\\AnyProject.AnyMix.Control";
@@ -5423,8 +5425,19 @@ void TrimControlMessage(char* text, int& length) {
 }
 
 const char* ControlReply(const char* text, int length) {
-  // ACTIVATE_VALORANT_MODE is the only command in this version.
-  // DEACTIVATE_VALORANT_MODE and GET_STATUS belong beside this check later.
+  if (ControlEquals(text, length, "GET_STATUS")) {
+    switch (g_mode.load()) {
+      case 0:
+        return "OK MODE=CHILL";
+      case 1:
+        return "OK MODE=VALORANT";
+      case 2:
+        return "OK MODE=FORTNITE";
+      default:
+        return "ERROR";
+    }
+  }
+  // DEACTIVATE_VALORANT_MODE belongs beside this check later.
   if (!ControlEquals(text, length, "ACTIVATE_VALORANT_MODE")) {
     return "ERROR";
   }

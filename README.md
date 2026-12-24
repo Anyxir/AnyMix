@@ -99,4 +99,4 @@ AnyMix does not force the ASIO sample rate. Set ASIO Link Pro to 48 kHz and pres
 
 A plug-in crash can take the mixer down with it. Bypass Local on that strip if a plug-in misbehaves.
 
-Other tools can talk to AnyMix through the local pipe `\\.\pipe\AnyProject.AnyMix.Control`. It takes one ASCII message and answers `OK` or `ERROR`. Today the only message is `ACTIVATE_VALORANT_MODE`.
+Other tools can talk to AnyMix through the local pipe `\\.\pipe\AnyProject.AnyMix.Control`. It takes one ASCII message and answers `OK` or `ERROR`. The messages are `ACTIVATE_VALORANT_MODE`, and `GET_STATUS`, which answers `OK MODE=CHILL`, `OK MODE=VALORANT` or `OK MODE=FORTNITE` and changes nothing.
